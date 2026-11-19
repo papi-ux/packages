@@ -79,9 +79,12 @@ printf '%s\n' "dnf $*" >> "$INSTALLER_COMMANDS"
 [ -z "${TOOL_STATUS:-}" ] || exit "$TOOL_STATUS"
 touch "$INSTALLED_MARKER"
 STUB
+# rpm-ostree status --pending-exit-77 answers 77, a deployment waiting for the
+# next boot, unless NOTHING_PENDING is set.
 cat > "$fixture_dir/bin/rpm-ostree" <<'STUB'
 #!/bin/sh
 printf '%s\n' "rpm-ostree $*" >> "$INSTALLER_COMMANDS"
+if [ "$1" = status ]; then [ -n "${NOTHING_PENDING:-}" ] && exit 0; exit 77; fi
 [ -n "${INSTALLED_MARKER:-}" ] || exit 99
 STUB
 cat > "$fixture_dir/bin/pacman" <<'STUB'
@@ -195,7 +198,7 @@ for release in 44 45 43 46 45.1; do
         fi
         if [ "$setup" = no-setup ] && grep -E '^ +\$ (sudo -H )?polaris --setup-host$' "$fixture_dir/output"; then failures=$((failures+1)); fi
         if [ "$setup" = default ] && [ "$distro" = fedora ] && ! grep -E '^ +\$ (sudo -H )?polaris --setup-host$' "$fixture_dir/output" >/dev/null; then failures=$((failures+1)); fi
-        if [ "$distro" = bazzite ] && ! grep -E '^ +\$ (sudo )?rpm-ostree install polaris$' "$fixture_dir/output" >/dev/null; then failures=$((failures+1)); fi
+        if [ "$distro" = bazzite ] && ! grep -E '^ +\$ (sudo )?rpm-ostree install --idempotent polaris$' "$fixture_dir/output" >/dev/null; then failures=$((failures+1)); fi
         # The dry run shows the check, in order: download, read, list, then the
         # import of that same file, keeping it, and the repository file.
         download="$(line_of '^ +\$ curl .* --output [^ ]*/polaris\.gpg https://repo\.papi-ux\.com/polaris\.gpg$')"
@@ -204,8 +207,16 @@ for release in 44 45 43 46 45.1; do
         import="$(line_of '^ +\$ (sudo )?rpm --import [^ ]*/polaris\.gpg$')"
         keep="$(line_of "^ +\\$ (sudo )?install -D -m 0644 [^ ]*/polaris\\.gpg $key_path\$")"
         repository="$(line_of '^ +\$ (sudo )?install -m 0644 [^ ]*/polaris\.repo /etc/yum\.repos\.d/polaris\.repo$')"
+        # rpm --import cannot write on an ostree host, whose rpm database is under the
+        # read-only /usr; rpm-ostree reads the kept key through gpgkey= instead. So a
+        # Bazzite run shows no import, and keeps the key straight after the check.
+        if [ "$distro" = bazzite ]; then
+          import_in_order=$([ "$import" = 0 ] && [ "$keep" -gt "$list_keys" ] && echo yes || echo no)
+        else
+          import_in_order=$([ "$import" -gt "$list_keys" ] && [ "$keep" -gt "$import" ] && echo yes || echo no)
+        fi
         if [ "$download" = 0 ] || [ "$read_key" -le "$download" ] || [ "$list_keys" -le "$read_key" ] ||
-          [ "$import" -le "$list_keys" ] || [ "$keep" -le "$import" ] || [ "$repository" -le "$keep" ] ||
+          [ "$import_in_order" != yes ] || [ "$repository" -le "$keep" ] ||
           ! grep -F 'pinned fingerprint 58017EDFFA9F803E07ED26F835F13F14FAAD15CC' "$fixture_dir/output" >/dev/null ||
           grep -E 'rpm --import https?:|fedora/polaris\.repo' "$fixture_dir/output"; then
           fail "Fedora $release $setup dry run shows the key check before the import"
@@ -288,7 +299,13 @@ for distro in fedora bazzite; do
     case "$key" in
       pinned|rerun|pinned-relative)
         downloaded_to="$(printf '%s\n' "$key_download" | sed -n 's/.* --output \([^ ]*\) .*/\1/p')"
-        if [ "$result" != 0 ] || ! grep -Fx '      rpm reads one key, and its fingerprint is the pinned one.' "$fixture_dir/output" >/dev/null ||
+        if [ "$distro" = bazzite ]; then
+          # An ostree host imports nothing into rpm; the kept key is what rpm-ostree reads.
+          if [ "$result" != 0 ] || ! grep -Fx '      rpm reads one key, and its fingerprint is the pinned one.' "$fixture_dir/output" >/dev/null ||
+            grep -E '^rpm --import ' "$INSTALLER_COMMANDS" || [ -e "$IMPORTED_KEY" ]; then
+            fail "$distro $key: the pinned key passes and nothing is imported into rpm"
+          fi
+        elif [ "$result" != 0 ] || ! grep -Fx '      rpm reads one key, and its fingerprint is the pinned one.' "$fixture_dir/output" >/dev/null ||
           ! grep -Fx "rpm --import $downloaded_to" "$INSTALLER_COMMANDS" >/dev/null ||
           [ "$(sha256sum < "$IMPORTED_KEY")" != "$(sha256sum < "$fixture_dir/pinned.asc")" ]; then
           fail "$distro $key: the pinned key passes and that same file is imported"
@@ -306,8 +323,11 @@ for distro in fedora bazzite; do
         elif [ "$distro" = fedora ] && [ "$key" != rerun ] && ! grep -Fx 'Installed Polaris 9.8.7-1.' "$fixture_dir/output" >/dev/null; then
           fail "$distro $key: the run ends in an install"
         fi
-        if [ "$distro" = bazzite ] && ! grep -Fx 'rpm-ostree install polaris' "$INSTALLER_COMMANDS" >/dev/null; then
+        if [ "$distro" = bazzite ] && ! grep -Fx 'rpm-ostree install --idempotent polaris' "$INSTALLER_COMMANDS" >/dev/null; then
           fail "$distro $key: the run ends in rpm-ostree install"
+        fi
+        if [ "$distro" = bazzite ] && ! grep -Fx 'Layered. Reboot to finish:  systemctl reboot' "$fixture_dir/output" >/dev/null; then
+          fail "$distro $key: with a deployment waiting, the run asks for the reboot"
         fi
         ;;
       *)
@@ -336,6 +356,35 @@ for distro in fedora bazzite; do
     checked=$((checked+1))
     printf 'checked key %s on %s %s (exit %s)\n' "$key" "$distro" "$release" "$result"
   done
+done
+
+# An ostree host running Polaris from this deployment, where rpm-ostree install
+# --idempotent stages nothing: the run says so and asks for no reboot. With
+# nothing waiting and Polaris not installed, it stops instead.
+for case_name in already-layered nothing-layered; do
+  : > "$INSTALLER_COMMANDS"
+  rm -f "$IMPORTED_KEY" "$WRITTEN_DIR"/*
+  if [ "$case_name" = already-layered ]; then touch "$INSTALLED_MARKER"; else rm -f "$INSTALLED_MARKER"; fi
+  result=0
+  (cd "$fixture_dir" && KEY_FIXTURE="$fixture_dir/pinned.asc" TMPDIR="$TMPDIR_FOR_KEYS" NOTHING_PENDING=1 \
+    sh "$fixture_dir/install-key.sh" --no-setup) > "$fixture_dir/output" 2>&1 || result=$?
+  log_check "bazzite $case_name" "$TMPDIR_FOR_KEYS"
+  if ! grep -Fx 'rpm-ostree install --idempotent polaris' "$INSTALLER_COMMANDS" >/dev/null ||
+    ! grep -Fx 'rpm-ostree status --pending-exit-77' "$INSTALLER_COMMANDS" >/dev/null ||
+    grep -F 'Reboot to finish' "$fixture_dir/output"; then
+    fail "bazzite $case_name: the run asks rpm-ostree whether a deployment waits, and asks for no reboot"
+  fi
+  if [ "$case_name" = already-layered ] &&
+    { [ "$result" != 0 ] ||
+      ! grep -Fx 'Polaris 9.8.7-1 was already layered, and rpm-ostree changed nothing.' "$fixture_dir/output" >/dev/null ||
+      ! grep -Fx 'Upgrades come with the system:  sudo rpm-ostree upgrade' "$fixture_dir/output" >/dev/null; }; then
+    fail "bazzite $case_name: a second run says nothing changed"
+  elif [ "$case_name" = nothing-layered ] &&
+    { [ "$result" = 0 ] || ! grep -F 'no deployment waits for the next boot and Polaris' "$fixture_dir/output" >/dev/null; }; then
+    fail "bazzite $case_name: the run stops when nothing was layered"
+  fi
+  checked=$((checked+1))
+  printf 'checked %s on bazzite 45 (exit %s)\n' "$case_name" "$result"
 done
 
 # Arch: pacman.conf gets the section this script writes, and a [polaris] section

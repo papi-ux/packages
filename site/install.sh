@@ -334,8 +334,8 @@ served_version() {
   return 0
 }
 
-# An ostree host layers rather than installs, and rpm-ostree never asks about a
-# key, so the import cannot be left to the package manager.
+# An ostree host layers rather than installs. rpm-ostree takes the key from the
+# repository file's gpgkey= line by itself and never asks about it.
 ostree=0
 [ -f /run/ostree-booted ] && ostree=1
 
@@ -450,14 +450,23 @@ packages for are listed at https://papi-ux.com/docs/quickstart/" ;;
   # check rather than installing anything, so the key goes in explicitly. The
   # import is the file just checked, not a second download.
   check_fedora_key
-  sudo_run rpm --import "$key_file"
+  # rpm keeps its database under /usr, which an ostree host mounts read-only, so
+  # rpm --import fails there ("can't create transaction lock ... Read-only file
+  # system"). rpm-ostree does not need it: it reads gpgkey= from the repository
+  # file written below, which names the key kept at KEY_PATH, and checks the
+  # repository metadata and every package against that key itself.
+  [ "$ostree" -eq 1 ] || sudo_run rpm --import "$key_file"
   # The repository file is written here, not downloaded. A served one could
   # turn gpgcheck off, or point gpgkey= at a key nobody checked, which dnf -y
   # then fetches and imports without asking. This one names the checked key by
   # its local path, so dnf never fetches a key, and its baseurl is BASE_URL's.
   # It overwrites the file an earlier run downloaded, as every run always has.
   sudo_run install -D -m 0644 "$key_file" "$KEY_PATH"
-  step_done "imported, and kept at $KEY_PATH"
+  if [ "$ostree" -eq 1 ]; then
+    step_done "kept at $KEY_PATH, where rpm-ostree reads it"
+  else
+    step_done "imported, and kept at $KEY_PATH"
+  fi
   [ "$dry_run" -eq 1 ] || fedora_repo_file > "$key_root/polaris.repo"
   step 2 'Repository' '/etc/yum.repos.d/polaris.repo'
   note '/etc/yum.repos.d/polaris.repo will read:'
@@ -466,13 +475,37 @@ packages for are listed at https://papi-ux.com/docs/quickstart/" ;;
   step_done 'written'
   if [ "$ostree" -eq 1 ]; then
     step 3 'Packages' 'layering Polaris'
-    sudo_run_live rpm-ostree install polaris
-    step_done 'layered, for the next boot'
-    step 4 'Host setup'
-    step_skipped 'it runs after the reboot'
-    say ''
-    say 'Layered. Reboot to finish:  systemctl reboot'
-    say 'After the reboot, run:      sudo -H polaris --setup-host'
+    # A second run finds polaris already requested, which rpm-ostree install
+    # refuses ("Package/capability 'polaris' is already requested") unless told
+    # that is fine. rpm-ostree upgrade moves it on from there.
+    sudo_run_live rpm-ostree install --idempotent polaris
+    # On a host already running Polaris from this deployment, that stages
+    # nothing, so asking for a reboot would not be true. status exits 77 when a
+    # deployment waits for the next boot, whoever staged it.
+    pending=1
+    if [ "$dry_run" -eq 0 ]; then
+      pending=0
+      rpm-ostree status --pending-exit-77 >/dev/null 2>&1 || [ "$?" -ne 77 ] || pending=1
+    fi
+    if [ "$pending" -eq 1 ]; then
+      step_done 'layered, for the next boot'
+      step 4 'Host setup'
+      step_skipped 'it runs after the reboot'
+      say ''
+      say 'Layered. Reboot to finish:  systemctl reboot'
+      say 'After the reboot, run:      sudo -H polaris --setup-host'
+    elif [ -n "$installed_before" ]; then
+      step_done 'already layered; nothing changed'
+      step 4 'Host setup'
+      step_skipped 'nothing was layered, so nothing waits for a reboot'
+      say ''
+      say "Polaris $installed_before was already layered, and rpm-ostree changed nothing."
+      say 'If host setup has not run yet:  sudo -H polaris --setup-host'
+      say 'Upgrades come with the system:  sudo rpm-ostree upgrade'
+    else
+      die "rpm-ostree finished, but no deployment waits for the next boot and Polaris
+is not installed. Its output${log_file:+, in the log,} says why."
+    fi
     return 0
   fi
   # dnf5 install only checks that an installed package is present, so a host on
