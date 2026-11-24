@@ -10,18 +10,27 @@
 # $releasever, $basearch and $arch are literal in repository files.
 # shellcheck disable=SC2016
 set -euo pipefail
+# The role suite drives the shipped file directly. Its command boundaries
+# work on macOS as well as the Fedora lane with the real key parser below.
+if [ "${1:-}" = --roles-only ]; then
+  shift
+  exec python3 -I scripts/test-installer-roles.py "$@"
+fi
 for tool in gpg rpmkeys python3; do
   command -v "$tool" >/dev/null 2>&1 || {
     printf 'test-guided-installer: %s was not found. Run this in a Fedora 44 or 45 container, as verify.yml does.\n' "$tool" >&2
     exit 1
   }
 done
+python3 -I scripts/test-installer-roles.py
 fixture_dir="$(mktemp -d "${TMPDIR:-/tmp}/polaris-installer-fixture.XXXXXX")"
 # The key cases start a gpg-agent under the fixture directory; stop it with it.
 trap 'GNUPGHOME="$fixture_dir/gnupg" gpgconf --kill all >/dev/null 2>&1 || true; rm -rf -- "$fixture_dir"' EXIT
 mkdir "$fixture_dir/bin" "$fixture_dir/written" "$fixture_dir/tmp-default" "$fixture_dir/modules"
 # Logs and key directories stay inside the fixture, which the trap removes.
 export TMPDIR="$fixture_dir/tmp-default"
+export HOME="$fixture_dir/home" XDG_CONFIG_HOME="$fixture_dir/config" XDG_DATA_HOME="$fixture_dir/data" XDG_CACHE_HOME="$fixture_dir/cache"
+mkdir "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME"
 # rpm -q answers from a marker the dnf stub leaves, so a real run can end in an
 # install. rpm --import keeps a copy of what it was given and records the path.
 cat > "$fixture_dir/bin/rpm" <<'STUB'
@@ -84,7 +93,10 @@ STUB
 cat > "$fixture_dir/bin/rpm-ostree" <<'STUB'
 #!/bin/sh
 printf '%s\n' "rpm-ostree $*" >> "$INSTALLER_COMMANDS"
-if [ "$1" = status ]; then [ -n "${NOTHING_PENDING:-}" ] && exit 0; exit 77; fi
+if [ "$1" = status ]; then
+  [ -z "${NOTHING_PENDING:-}" ] && grep -q '^rpm-ostree install ' "$INSTALLER_COMMANDS" && exit 77
+  exit 0
+fi
 [ -n "${INSTALLED_MARKER:-}" ] || exit 99
 STUB
 cat > "$fixture_dir/bin/pacman" <<'STUB'
@@ -227,7 +239,7 @@ for release in 44 45 43 46 45.1; do
           fail "Fedora $release refused before trust changes"
         fi ;;
     esac
-    if grep -Ev '^rpm -q ' "$INSTALLER_COMMANDS"; then failures=$((failures+1)); fi
+    if grep -Ev '^rpm -q |^rpm-ostree status --pending-exit-77$' "$INSTALLER_COMMANDS"; then failures=$((failures+1)); fi
     if [ -n "$(find "${TMPDIR:-/tmp}" -maxdepth 1 -name 'polaris-key.XXXXXX' 2>/dev/null)" ]; then
       fail "a dry run created the placeholder key directory"
     fi
@@ -343,7 +355,7 @@ for distro in fedora bazzite; do
         fi
         # Nothing was written: the only commands run are the installed-version
         # queries and the one download into the temporary directory.
-        if grep -Ev '^rpm -q |^curl .* --output [^ ]*/polaris-key\.[^ /]*/polaris\.gpg https://repo\.papi-ux\.com/polaris\.gpg$' "$INSTALLER_COMMANDS" ||
+        if grep -Ev '^rpm -q |^rpm-ostree status --pending-exit-77$|^curl .* --output [^ ]*/polaris-key\.[^ /]*/polaris\.gpg https://repo\.papi-ux\.com/polaris\.gpg$' "$INSTALLER_COMMANDS" ||
           [ -e "$IMPORTED_KEY" ] || [ -e "$INSTALLED_MARKER" ] || [ -n "$(ls -A "$WRITTEN_DIR")" ]; then
           fail "$distro $key: nothing written"
         fi
@@ -548,7 +560,7 @@ if [ "$result" != 0 ] || grep -q "[$esc$cr]" "$fixture_dir/output" ||
   [ "$(grep -cE '^\[[1-4]/4\] (Signing key|Repository|Packages|Host setup)' "$fixture_dir/output")" != 4 ] ||
   [ "$(grep -c '^      done  ' "$fixture_dir/output")" != 4 ] ||
   ! grep -Fx '      done  Polaris 9.8.7-1 installed (27 packages, 58 MiB); 1 warning in the log' "$fixture_dir/output" >/dev/null ||
-  ! grep -Fx '      done  host ready, no reboot needed' "$fixture_dir/output" >/dev/null ||
+  ! grep -Fx '      done  host setup finished' "$fixture_dir/output" >/dev/null ||
   ! grep -Fx '      $ polaris --setup-host' "$fixture_dir/output" >/dev/null ||
   grep -E 'Transaction Summary|Complete!|Linux host setup|Info:|isolation additionally need|Mirror Desktop' "$fixture_dir/output" ||
   ! grep -Fx 'Installed Polaris 9.8.7-1.' "$fixture_dir/output" >/dev/null ||
@@ -644,7 +656,7 @@ for terminal in pipe pty; do
       sh "$fixture_dir/install.sh" > "$fixture_dir/output" 2>&1 || result=$?
   else
     TERM=xterm-256color LC_ALL=C.UTF-8 KEY_FIXTURE="$fixture_dir/pinned.asc" TOOL_OUTPUT="$fixture_dir/pacman-stop" TOOL_STATUS=1 \
-      python3 -I "$fixture_dir/terminal.py" "$fixture_dir/raw" sh "$fixture_dir/install.sh" || result=$?
+      python3 -I "$fixture_dir/terminal.py" "$fixture_dir/raw" sh "$fixture_dir/install.sh" --yes || result=$?
     screen_text > "$fixture_dir/output"
   fi
   if [ "$result" != 1 ] ||
@@ -667,7 +679,7 @@ done
 fedora_host
 result=0
 TERM=xterm-256color LC_ALL=C.UTF-8 KEY_FIXTURE="$fixture_dir/pinned.asc" TOOL_OUTPUT="$fixture_dir/dnf-output" \
-  SETUP_OUTPUT="$fixture_dir/setup-output" python3 -I "$fixture_dir/terminal.py" "$fixture_dir/raw" sh "$fixture_dir/install-key.sh" || result=$?
+  SETUP_OUTPUT="$fixture_dir/setup-output" python3 -I "$fixture_dir/terminal.py" "$fixture_dir/raw" sh "$fixture_dir/install-key.sh" --yes || result=$?
 screen_text > "$fixture_dir/output"
 if [ "$result" != 0 ] || ! grep -qF "${esc}[32m" "$fixture_dir/raw" || ! grep -qF "${esc}[2m" "$fixture_dir/raw" ||
   ! grep -qF "${cr}${esc}[K" "$fixture_dir/raw" || ! grep -qF '[27/29] Installing polaris-0:9.8.7-1.x8' "$fixture_dir/raw" ||
@@ -687,10 +699,10 @@ for variant in no-color dumb; do
   result=0
   if [ "$variant" = no-color ]; then
     NO_COLOR=1 TERM=xterm-256color LC_ALL=C.UTF-8 KEY_FIXTURE="$fixture_dir/pinned.asc" TOOL_OUTPUT="$fixture_dir/dnf-output" \
-      python3 -I "$fixture_dir/terminal.py" "$fixture_dir/raw" sh "$fixture_dir/install-key.sh" --no-setup || result=$?
+      python3 -I "$fixture_dir/terminal.py" "$fixture_dir/raw" sh "$fixture_dir/install-key.sh" --yes --no-setup || result=$?
   else
     TERM=dumb LC_ALL=C.UTF-8 KEY_FIXTURE="$fixture_dir/pinned.asc" TOOL_OUTPUT="$fixture_dir/dnf-output" \
-      python3 -I "$fixture_dir/terminal.py" "$fixture_dir/raw" sh "$fixture_dir/install-key.sh" --no-setup || result=$?
+      python3 -I "$fixture_dir/terminal.py" "$fixture_dir/raw" sh "$fixture_dir/install-key.sh" --yes --no-setup || result=$?
   fi
   screen_text > "$fixture_dir/output"
   if [ "$result" != 0 ] || grep -qE "$esc\\[[0-9;]*m" "$fixture_dir/raw" ||
@@ -709,7 +721,7 @@ done
 fedora_host
 result=0
 TERM=xterm-256color LC_ALL=C LANG=C KEY_FIXTURE="$fixture_dir/pinned.asc" TOOL_OUTPUT="$fixture_dir/dnf-output" \
-  python3 -I "$fixture_dir/terminal.py" "$fixture_dir/raw" sh "$fixture_dir/install-key.sh" --no-setup || result=$?
+  python3 -I "$fixture_dir/terminal.py" "$fixture_dir/raw" sh "$fixture_dir/install-key.sh" --yes --no-setup || result=$?
 screen_text > "$fixture_dir/output"
 if [ "$result" != 0 ] || ! grep -qF "${esc}[32m" "$fixture_dir/raw" ||
   LC_ALL=C grep -q '[^[:print:][:space:][:cntrl:]]' "$fixture_dir/raw" ||

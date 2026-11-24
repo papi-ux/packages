@@ -97,6 +97,75 @@ The key must be RSA. `rpmsign` exits 0 on an Ed25519 key and signs nothing at
 all, which is why `scripts/build-package-repos.sh` verifies the signature after
 signing rather than trusting the exit code.
 
+### Choose what this PC does
+
+Run the installer as your desktop user. At a terminal, including with the
+one-command pipe, it shows the detected OS, edition, desktop, package route
+and manual guides. Type a role number and press Enter.
+
+| Role | What Apply changes | What to open afterwards |
+| --- | --- | --- |
+| Stream from this PC | The signed system package `polaris` and, if selected, host input setup. An installed `polaris-kms` stays in step on upgrade. | Start `polaris` in the desktop session and open its local web console. Approve the request from the playing device there. |
+| Play on this device | The desktop user's signed Nova Stable or Beta Flatpak and KDE 6.10 runtime. | Run the displayed `flatpak run --user … --standalone` command and choose the streaming PC in Nova. |
+| Both on this PC | The reviewed host operation followed by the reviewed player operation. | The Polaris console manages the host. Nova opens the player. |
+
+The review shows commands, package IDs, privilege and next actions. Use `h`
+to change host setup where applicable, `c` to change Nova's branch, `b` for
+roles and `q` to quit. Only `a` applies the reviewed plan.
+
+The role picker shows the Polaris mascot raising a hand. The figure is still
+and the picker accepts input immediately. Narrow terminals (under 40 columns),
+non-UTF-8 locales and plain mode show a short text description. Use `--plain`,
+`NO_COLOR=1` or `TERM=dumb` for plain output. `--reduced-motion` also keeps
+installation progress still.
+
+```sh
+curl -fsSL https://repo.papi-ux.com/install.sh | sh
+curl -fsSL https://repo.papi-ux.com/install.sh | sh -s -- --dry-run --role both
+curl -fsSL https://repo.papi-ux.com/install.sh | sh -s -- --yes --role client --channel stable
+```
+
+A redirected invocation without a role retains the historical host operation.
+`--yes` or `--non-interactive` also bypasses keyboard review on a terminal.
+Unattended administrative steps use `sudo -n` and require existing authority.
+A dry run only reads local state and prints the plan.
+
+**Host support.** The published repository targets x86_64 Fedora 44/45,
+including compatible rpm-ostree deployments, and Arch/CachyOS. Arch installation
+includes a full system upgrade. An existing pending deployment must be settled
+before another Polaris transaction. The installer reports a newly staged layer
+separately from a package in the booted system.
+
+**Player support.** The signed desktop/Deck route needs x86_64 Linux and an
+existing Flatpak command. Run it as the player. It checks the publisher's
+`nova.flatpakrepo` bytes before adding the `nova` user remote, checks
+the remote URL, signature settings and keyring, and uses a signature-checking
+Flathub remote for `runtime/org.kde.Platform/x86_64/6.10`. It verifies the
+installed ref, commit, origin and runtime after the transaction. Always launch
+the full reviewed ref, for example
+`flatpak run --user app/com.papi_ux.Nova/x86_64/stable --standalone`.
+System installations, other branches and managed Steam shortcuts have their
+own scope. Use Get Nova for managed launcher migration, Steam Frame, or an
+existing trust configuration the installer cannot verify. An already installed
+`gpg` can identify re-serialized public keys. A publisher descriptor or key
+rotation requires review of the pins in this script.
+[Get Nova](https://papi-ux.com/downloads/) · [Signed Linux channels](https://github.com/papi-ux/nova/blob/4d6c40f573989a6abc7088a94af9696df05094be/docs/linux-updates.md)
+
+**Removal.** Review `--uninstall --role host|client|both`. Unattended removal
+requires `--yes`. Host removal targets only the installed `polaris` and
+`polaris-kms` packages. rpm and pacman enforce dependent-package checks.
+rpm-ostree stages removal for the next boot. Nova removal targets only the
+reviewed user ref and keeps its data, other branches, runtimes and remotes.
+A failed second operation leaves the first operation in place.
+
+A user-service status or a Flatpak process listing is reported when available.
+The installer launches neither interface and never attempts pairing. Logs can
+be found at the printed private path. To exercise the shipped script locally
+with command fixtures and a private PTY, run
+`bash scripts/test-guided-installer.sh --roles-only`. Add `--output DIR` to
+retain transcripts, inputs, command records and exit codes in a new directory.
+The default Fedora suite also covers the original real rpmkeys parser checks.
+
 ### Fedora release trees
 
 The shared `fedora/polaris.repo` uses
@@ -124,7 +193,7 @@ comments aside; otherwise the run stops before trusting a key or running pacman.
 `scripts/test-guided-installer.sh` checks both files against the templates in
 `scripts/build-package-repos.sh`, so the two cannot drift apart.
 
-The installer runs four steps: signing key, repository, packages and host
+The Polaris install runs four steps covering signing key, repository, packages and host
 setup. Each command is printed under its step before it runs, in a dry run as
 well. What dnf, rpm-ostree, pacman and `polaris --setup-host` print goes to a
 mode-0600 log, `polaris-install-<time>-<random>.log` in `$TMPDIR` or `/tmp`,

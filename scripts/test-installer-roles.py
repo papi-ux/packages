@@ -1,0 +1,533 @@
+"""Run the shipped installer with an isolated user, fixture commands and a private PTY."""
+import argparse
+import errno
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import pty
+import re
+import select
+import shlex
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+import unittest
+
+SOURCE = Path(__file__).resolve().parents[1] / "site/install.sh"
+BOUNDARY = Path(__file__).resolve().parent / "fixtures/guided-installer/command.py"
+APP = "app/com.papi_ux.Nova/x86_64/"
+RUNTIME = "runtime/org.kde.Platform/x86_64/6.10"
+OTHER = "app/org.example.Other/x86_64/stable"
+ORIGINAL = {"packages": {"unrelated": "7"}, "refs": {OTHER: ["flathub", "f" * 64]}, "remotes": {}}
+CHOOSER = "Choose a role"
+REVIEW = "Review [a = Apply"
+
+
+class RoleInstaller(unittest.TestCase):
+    def setUp(self):
+        self.case = ROOT / self._testMethodName
+        self.case.mkdir(mode=0o700)
+        self.bin = self.case / "bin"
+        for name in ("home", "config", "data", "tmp", "cache", "bin"):
+            (self.case / name).mkdir()
+        self.os_file = self.case / "os-release"
+        self.os_file.write_text('ID=fedora\nVERSION_ID=45\nVARIANT="KDE Plasma Desktop"\nPRETTY_NAME="Fedora Linux 45"\n')
+        (self.case / "state.json").write_text(json.dumps(ORIGINAL))
+        (self.case / "pacman.conf").write_text("[core]\n")
+        self.sentinels = [self.case / "config/polaris/library", self.case / "home/.var/app/com.papi_ux.Nova/data/pairing"]
+        for path in self.sentinels:
+            path.parent.mkdir(parents=True)
+            path.write_text("fixture player data\n")
+        for cmd in ("sh", "awk", "chmod", "cut", "date", "grep", "head", "mkdir", "mktemp",
+                    "rm", "sed", "sha256sum", "stty", "tail", "tr", "wc"):
+            (self.bin / cmd).symlink_to(shutil.which(cmd))
+        (self.bin / "python3").symlink_to(sys.executable)
+        for cmd in ("cat", "id", "uname", "stat", "sudo", "curl", "rpmkeys", "rpm", "dnf", "install",
+                    "polaris", "rpm-ostree", "pacman", "pacman-key", "tee", "flatpak", "systemctl"):
+            (self.bin / cmd).symlink_to(BOUNDARY)
+        self.env = dict(PATH=str(self.bin), HOME=str(self.case / "home"),
+                        XDG_CONFIG_HOME=str(self.case / "config"), XDG_DATA_HOME=str(self.case / "data"),
+                        XDG_CACHE_HOME=str(self.case / "cache"), TMPDIR=str(self.case / "tmp"),
+                        XDG_CURRENT_DESKTOP="KDE", TERM="dumb", LANG="C", LC_ALL="C", FIXTURE=str(self.case))
+        self.invocations = 0
+
+    def tearDown(self):
+        for path in self.sentinels:
+            self.assertEqual(path.read_text(), "fixture player data\n")
+        self.assertEqual(self.state["packages"]["unrelated"], "7")
+        self.assertEqual(self.state["refs"][OTHER], ["flathub", "f" * 64])
+        for path in (self.case / "tmp").iterdir():
+            self.assertTrue(path.is_file() and path.name.startswith("polaris-install-"), path)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
+    @property
+    def state(self):
+        return json.loads((self.case / "state.json").read_text())
+
+    def change(self, **changes):
+        state = self.state
+        state.update(changes)
+        (self.case / "state.json").write_text(json.dumps(state))
+
+    def records(self, name):
+        path = self.case / name
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def capture(self, argv, kind):
+        self.invocations += 1
+        stem = self.case / f"{self.invocations:02d}-{kind}"
+        stem.with_suffix(".argv").write_text(json.dumps(argv) + "\n")
+        return stem
+
+    def run_cli(self, *args, status=0):
+        argv = [INSTALL_SH, str(SOURCE), *args]
+        stem = self.capture(argv, "pipe")
+        result = subprocess.run(argv, stdin=subprocess.DEVNULL, stderr=subprocess.STDOUT,
+                                stdout=subprocess.PIPE, cwd=self.case, env=self.env, timeout=20)
+        stem.with_suffix(".txt").write_bytes(result.stdout)
+        stem.with_suffix(".exit").write_text(str(result.returncode) + "\n")
+        text = result.stdout.decode()
+        self.assertEqual(result.returncode, status, text)
+        return text
+
+    def terminal(self, steps, args=(), argv=None, status=0, size=None):
+        argv = argv or [INSTALL_SH, str(SOURCE), *args]
+        stem = self.capture(argv, "tty")
+        pid, fd = pty.fork()
+        if pid == 0:
+            if size is not None:
+                columns, rows = size
+                fcntl.ioctl(1, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
+            os.chdir(self.case)
+            os.execve(argv[0], argv, self.env)
+        transcript = bytearray()
+        pos = 0
+        pending = list(steps)
+        inputs = []
+        deadline = time.monotonic() + 25
+        try:
+            with stem.with_suffix(".txt").open("wb") as stream:
+                while time.monotonic() < deadline:
+                    if not select.select([fd], [], [], 0.2)[0]:
+                        continue
+                    try:
+                        data = os.read(fd, 65536)
+                    except OSError as exc:
+                        if exc.errno != errno.EIO:
+                            raise
+                        break
+                    if not data:
+                        break
+                    stream.write(data)
+                    stream.flush()
+                    transcript.extend(data)
+                    if pending:
+                        prompt, answer, *changes = pending[0]
+                        index = transcript.find(prompt.encode(), pos)
+                        if index >= 0:
+                            pending.pop(0)
+                            pos = index + len(prompt)
+                            if size is not None and not inputs:
+                                actual = os.get_terminal_size(fd)
+                                self.assertEqual(tuple(actual), size)
+                                stem.with_suffix(".size").write_text(f"{actual.columns}x{actual.lines}\n")
+                                stem.with_suffix(".opening").write_bytes(transcript)
+                            inputs.append({"prompt": prompt, "keys": answer,
+                                           "effectsSoFar": len(self.records("effects"))})
+                            if changes:
+                                changes[0]()
+                            os.write(fd, answer.encode())
+                else:
+                    os.killpg(pid, signal.SIGKILL)
+                    self.fail(f"terminal timed out waiting for {pending!r}: {stem}")
+        finally:
+            os.close(fd)
+            _, child_status = os.waitpid(pid, 0)
+            code = os.waitstatus_to_exitcode(child_status)
+            stem.with_suffix(".exit").write_text(str(code) + "\n")
+            stem.with_suffix(".keys").write_text(json.dumps(inputs, indent=2) + "\n")
+        view = transcript.decode().replace("\r\n", "\n")
+        self.assertFalse(pending, f"missing keyboard prompt: {pending}: {view}")
+        self.assertEqual(code, status, view)
+        self.assertTrue(all(row["effectsSoFar"] == 0 for row in inputs), inputs)
+        return view
+
+    def no_changes(self):
+        self.assertEqual([], self.records("effects"))
+        self.assertEqual([], self.records("privilege"))
+        self.assertEqual([], list((self.case / "tmp").iterdir()))
+        self.assertFalse((self.case / "data/flatpak").exists())
+        self.assertEqual((self.case / "pacman.conf").read_text(), "[core]\n")
+
+    def test_quit_before_apply(self):
+        view = self.terminal([(CHOOSER, "3\n"), (REVIEW, "q\n")])
+        self.assertIn("Nothing was changed.", view)
+        self.assertIn("sudo dnf install -y polaris", view)
+        self.assertIn(APP + "stable", view)
+        self.no_changes()
+
+    def mascot_frame(self, args=(), size=(80, 24), prompt="Choose a role [1/2/3, Enter = host, q = quit]: ",
+                     argv=None, review=False):
+        steps = [(prompt, "1\n"), (REVIEW, "q\n")] if review else [(prompt, "q\n")]
+        self.assertIn("Nothing was changed.", self.terminal(steps, args, argv, size=size))
+        self.no_changes()
+        raw = (self.case / f"{self.invocations:02d}-tty.opening").read_bytes()
+        self.assertTrue(raw.endswith(prompt.encode()))
+        return raw.decode().replace("\r\n", "\n")
+
+    def assert_mascot_trace(self, frame):
+        # Pin the complete 25 x 11 cell trace of Polaris/polaris.png at b0fc120.
+        # A label or a different drawing would lose the hand, visor/eyes or tail.
+        plain = re.sub(r"\x1b\[[0-9;]*m", "", frame)
+        rows = [line for line in plain.splitlines() if re.search(r"[\u2800-\u28ff]", line)]
+        self.assertEqual(len(rows), 11, "the opening frame must show the traced Polaris figure")
+        trace = "\n".join(rows) + "\n"
+        self.assertIn(trace, plain[:plain.index("  1  Stream from this PC")])
+        self.assertEqual(hashlib.sha256(trace.encode()).hexdigest(),
+                         "23889d780de29f095d73ec27c13dd756b9cfa5eb3852b76af856230c00ad22d1")
+        self.assertNotIn("\x1b", plain)
+        self.assertNotIn("\r", plain)
+
+    def test_mascot_in_opening_role_frame(self):
+        self.env.update(TERM="xterm-256color", LC_ALL="en_US.UTF-8")
+        self.assert_mascot_trace(self.mascot_frame())
+
+    def test_mascot_plain_role_frames(self):
+        for args, env in [(["--plain"], {}), (["--no-color"], {}), ([], {"NO_COLOR": "1"}),
+                          ([], {"TERM": "dumb"}), ([], {"LC_ALL": "C"})]:
+            with self.subTest(args=args, env=env):
+                self.env.update(TERM="xterm-256color", LC_ALL="en_US.UTF-8")
+                self.env.pop("NO_COLOR", None)
+                self.env.update(env)
+                frame = self.mascot_frame(args)
+                self.assertIn("Polaris raises a hand.\n\n  1  Stream from this PC - Polaris", frame)
+                self.assertTrue(frame.isascii())
+                if self.env["LC_ALL"] != "C":
+                    self.assertNotIn("\x1b", frame)
+
+    def test_mascot_narrow_role_frames(self):
+        self.env.update(TERM="xterm-256color", LC_ALL="en_US.UTF-8")
+        for columns in (24, 39, 40):
+            with self.subTest(columns=columns):
+                frame = self.mascot_frame(size=(columns, 14), prompt="Choose a role [1/2/3]: ", review=True)
+                self.assertTrue(frame.endswith("Enter = host, q = quit\nChoose a role [1/2/3]: "))
+                if columns == 40:
+                    self.assert_mascot_trace(frame)
+                else:
+                    self.assertIn("Polaris raises a hand.", frame)
+                    self.assertNotRegex(frame, r"[\u2800-\u28ff]")
+                options = frame[frame.index("  1  "):]
+                self.assertTrue(all(len(line) <= columns for line in options.splitlines()), options)
+                if columns == 24:
+                    self.assertIn("  1  Stream from this PC\n     Polaris", options)
+                    self.assertIn("  2  Play on this device\n     Nova", options)
+                self.assertIn("  3  Both on this PC", options)
+
+    def test_mascot_reduced_motion_in_piped_role_frame(self):
+        self.env.update(TERM="xterm-256color", LC_ALL="en_US.UTF-8")
+        argv = [INSTALL_SH, "-c", '/bin/cat "$1" | "$2" -s -- --reduced-motion', "fixture", str(SOURCE), INSTALL_SH]
+        self.assert_mascot_trace(self.mascot_frame(argv=argv, review=True))
+        self.env["REDUCE_MOTION"] = "1"
+        self.assert_mascot_trace(self.mascot_frame(review=True))
+
+    def test_piped_entrypoint_edit_back_and_apply_both(self):
+        # Same stdin topology as curl | sh. cat only supplies checked-in bytes.
+        self.env.update(NO_COLOR="1", TERM="xterm-256color")
+        view = self.terminal([(CHOOSER, "3\n"), (REVIEW, "h\n"), (REVIEW, "b\n"),
+                              (CHOOSER, "2\n"), (REVIEW, "c\n"), (REVIEW, "b\n"),
+                              (CHOOSER, "3\n"), (REVIEW, "a\n")],
+                             argv=[INSTALL_SH, "-c", '/bin/cat "$1" | "$2"', "fixture", str(SOURCE), INSTALL_SH])
+        for label in ("Polaris raises a hand.", "Fedora Linux 45", "KDE Plasma Desktop", "Desktop: KDE",
+                      "Host manager: dnf", "Manual player:", "Stream from this PC", "Play on this device",
+                      "User Flatpak (no sudo)", "Installed Polaris", "Installed Nova beta", "Manage this host",
+                      "Play on this PC - open Nova: flatpak run --user " + APP + "beta --standalone"):
+            self.assertIn(label, view)
+        self.assertNotIn("\x1b", view)
+        self.assertNotIn(["polaris", "--setup-host"], self.records("effects"))
+        self.assertIn(APP + "beta", self.state["refs"])
+        self.assertNotIn(APP + "stable", self.state["refs"])
+        self.assertEqual(self.state["packages"]["polaris"], "1.5.0-1")
+        self.assertEqual(1, len(list((self.case / "tmp").iterdir())))
+
+    def test_client_only_on_ubuntu_without_sudo(self):
+        self.os_file.write_text('ID=ubuntu\nVERSION_ID=24.04\n')
+        (self.bin / "sudo").unlink()
+        view = self.terminal([(CHOOSER, "1\n"), (CHOOSER, "2\n"), (REVIEW, "a\n")])
+        self.assertIn("there is no guided repository here", view)
+        self.assertIn("Installed Nova stable", view)
+        self.assertNotIn("Installing Polaris", view)
+        self.assertEqual([], self.records("privilege"))
+        self.assertNotIn("polaris", self.state["packages"])
+
+    def test_legacy_unattended_host_then_upgrade_then_installed(self):
+        self.assertIn("Installed Polaris 1.5.0-1.", self.run_cli())
+        self.assertIn(["polaris", "--setup-host"], self.records("effects"))
+        self.change(packages={"polaris": "1.4.0-1", "polaris-kms": "1.4.0-1", "unrelated": "7"})
+        self.assertIn("Upgraded Polaris from 1.4.0-1 to 1.5.0-1.", self.run_cli("--no-setup"))
+        self.assertIn(["dnf", "upgrade", "-y", "polaris", "polaris-kms"], self.records("effects"))
+        self.assertIn("already installed", self.run_cli("--no-setup"))
+        self.assertFalse(any(cmd[0] == "flatpak" for cmd in self.records("calls")))
+
+    def test_client_fresh_update_installed_and_remove(self):
+        self.assertIn("Installed Nova stable", self.run_cli("--role", "client"))
+        refs = self.state["refs"]
+        refs[APP + "stable"][1] = "b" * 64
+        refs[APP + "beta"] = ["nova", "c" * 64]
+        self.change(refs=refs)
+        self.assertIn("Updated Nova stable", self.run_cli("--role", "client"))
+        self.assertIn("Nova stable was already installed", self.run_cli("--role", "client"))
+        offset = len(self.records("effects"))
+        self.assertIn("Removed " + APP + "stable", self.run_cli("--yes", "--uninstall", "--role", "client"))
+        self.assertEqual(self.records("effects")[offset:],
+                         [["flatpak", "uninstall", "--user", "--noninteractive", "--no-related", APP + "stable"]])
+        self.assertIn("already absent", self.run_cli("--yes", "--uninstall", "--role", "client"))
+        self.assertIn(APP + "beta", self.state["refs"])
+        self.assertIn(RUNTIME, self.state["refs"])
+        self.assertEqual([], self.records("privilege"))
+
+    def test_uninstall_apply_never_upgrades(self):
+        self.change(packages={"polaris": "old", "polaris-kms": "old", "unrelated": "7"})
+        view = self.terminal([(CHOOSER, "\n"), (REVIEW, "\n"), (REVIEW, "a\n")], args=["--uninstall"])
+        self.assertIn("Uninstall | Stream from this PC", view)
+        self.assertEqual([["rpm", "-e", "polaris", "polaris-kms"]], self.records("effects"))
+        self.assertEqual({"unrelated": "7"}, self.state["packages"])
+
+    def test_uninstall_preserves_dependent_packages(self):
+        self.change(packages={"polaris": "old", "unrelated": "7"}, dependent=True)
+        self.assertIn("status 11", self.run_cli("--uninstall", "--yes", status=11))
+        self.assertIn("polaris", self.state["packages"])
+        self.assertEqual([["rpm", "-e", "polaris"]], self.records("effects"))
+
+    def test_unattended_remove_needs_confirmation(self):
+        self.assertIn("requires --yes", self.run_cli("--uninstall", status=1))
+        self.no_changes()
+
+    def test_arch_remove_exact_targets(self):
+        self.os_file.write_text("ID=cachyos\nID_LIKE=arch\n")
+        self.change(packages={"polaris": "old", "unrelated": "7"})
+        self.run_cli("--yes", "--uninstall")
+        self.assertEqual([["pacman", "-R", "--noconfirm", "polaris"]], self.records("effects"))
+
+    def test_unsupported_arch_and_distro(self):
+        self.change(arch="aarch64")
+        for role in ("host", "client", "both"):
+            self.assertIn("x86_64", self.run_cli("--role", role, "--dry-run", status=1))
+        self.change(arch="x86_64")
+        self.os_file.write_text("ID=fedora\nVERSION_ID=46\n")
+        self.assertIn("Fedora 44 and 45 only", self.run_cli(status=1))
+        self.os_file.write_text("ID=steamos\nID_LIKE=arch\n")
+        self.assertIn("/docs/steamos/", self.run_cli(status=1))
+        self.no_changes()
+
+    def test_root_or_missing_flatpak_cannot_select_client(self):
+        self.change(uid=0)
+        self.assertIn("desktop user", self.run_cli("--role", "both", status=1))
+        self.change(uid=1000)
+        (self.bin / "flatpak").unlink()
+        self.assertIn("flatpak is unavailable", self.run_cli("--role", "both", status=1))
+        self.no_changes()
+
+    def test_dry_run_both_ref_and_commands_only(self):
+        self.env.update(TERM="xterm-256color", LC_ALL="en_US.UTF-8")
+        view = self.run_cli("--dry-run", "--role", "both", "--channel", "beta")
+        self.assertIn("sudo -n dnf install -y polaris", view)
+        self.assertIn("flatpak install --user --noninteractive --no-deps --no-related nova " + APP + "beta", view)
+        self.assertNotIn("Installed Nova", view)
+        self.assertNotIn(CHOOSER, view)
+        self.assertNotIn("Polaris raises a hand.", view)
+        self.assertNotRegex(view, r"[\u2800-\u28ff]")
+        self.no_changes()
+
+    def test_partial_both_stops_after_host_success(self):
+        self.change(fail=["flatpak", "install"])
+        view = self.terminal([(CHOOSER, "3\n"), (REVIEW, "a\n")], status=23)
+        self.assertIn("Both stopped during the Nova step. Polaris: installed 1.5.0-1.", view)
+        self.assertEqual("1.5.0-1", self.state["packages"]["polaris"])
+        self.assertIn("nova", self.state["remotes"])
+        self.assertNotIn(APP + "stable", self.state["refs"])
+        self.assertNotIn("Installed Nova", view)
+
+    def test_both_first_command_failure_leaves_client_unattempted(self):
+        self.change(fail=["dnf", "install"])
+        view = self.run_cli("--role", "both", status=23)
+        self.assertIn("Nova was not attempted", view)
+        self.assertNotIn("polaris", self.state["packages"])
+        self.assertFalse(any(cmd[0] == "flatpak" for cmd in self.records("effects")))
+
+    def test_polaris_key_mismatch_before_import(self):
+        self.change(rpm_fingerprint="9" * 40)
+        self.assertIn("has fingerprint", self.run_cli(status=1))
+        self.assertEqual(["curl"], [cmd[0] for cmd in self.records("effects")])
+        self.assertFalse((self.case / "polaris.repo").exists())
+
+    def test_modified_descriptor_rejected_before_flatpak(self):
+        self.change(bad_descriptor=True)
+        self.assertIn("checksum mismatch", self.run_cli("--role", "client", status=1))
+        self.assertEqual(["curl"], [cmd[0] for cmd in self.records("effects")])
+
+    def test_existing_nova_remote_trust(self):
+        self.run_cli("--role", "client")
+        n = len(self.records("effects"))
+        repo = self.case / "data/flatpak/repo"
+        config = repo / "config"
+        original = config.read_text()
+        config.write_text(original.replace("gpg-verify-summary=true", "gpg-verify-summary=false"))
+        self.assertIn("signature checks", self.run_cli("--role", "client", status=1))
+        config.write_text(original)
+        (repo / "nova.trustedkeys.gpg").write_bytes(b"other keyring")
+        self.assertIn("keyring", self.run_cli("--role", "client", status=1))
+        self.assertEqual(n, len(self.records("effects")))
+
+    def test_missing_package_readback_is_failure(self):
+        self.change(missing_app=True)
+        self.assertIn("could not be verified", self.run_cli("--role", "client", status=1))
+
+    def test_ostree_install_and_pending_reboot(self):
+        self.change(ostree=True)
+        view = self.run_cli("--role", "both")
+        self.assertIn("Layered. Reboot to finish:", view)
+        self.assertIn("Installed Nova stable", view)
+        self.assertNotIn("Installed Polaris", view)
+        self.assertNotIn(["polaris", "--setup-host"], self.records("effects"))
+        self.assertFalse(any(cmd[:2] == ["rpm", "--import"] for cmd in self.records("effects")))
+        n = len(self.records("effects"))
+        self.assertIn("already pending", self.run_cli("--uninstall", "--yes", status=1))
+        self.assertEqual(n, len(self.records("effects")))
+
+    def test_ostree_remove_waits_for_reboot(self):
+        self.change(ostree=True, packages={"polaris": "old", "unrelated": "7"})
+        self.assertIn("removal staged; reboot required", self.run_cli("--uninstall", "--yes"))
+        self.assertIn("polaris", self.state["packages"])
+        self.assertEqual([["rpm-ostree", "uninstall", "polaris"]], self.records("effects"))
+
+    def test_ostree_failed_status_is_unknown(self):
+        self.change(ostree=True, ostree_status=5)
+        self.assertIn("Deployment state is unknown", self.run_cli(status=1))
+        self.no_changes()
+
+    def test_uninstall_both_keeps_other_channels_and_remotes(self):
+        self.run_cli("--role", "both", "--no-setup")
+        refs = self.state["refs"]
+        refs[APP + "beta"] = ["nova", "e" * 64]
+        self.change(refs=refs)
+        remotes = self.state["remotes"]
+        offset = len(self.records("effects"))
+        view = self.run_cli("--uninstall", "--yes", "--role", "both")
+        self.assertIn("Polaris: removed", view)
+        self.assertIn("Removed " + APP + "stable", view)
+        self.assertEqual(self.records("effects")[offset:],
+                         [["rpm", "-e", "polaris"],
+                          ["flatpak", "uninstall", "--user", "--noninteractive", "--no-related", APP + "stable"]])
+        self.assertIn(APP + "beta", self.state["refs"])
+        self.assertIn(RUNTIME, self.state["refs"])
+        self.assertEqual(self.state["remotes"], remotes)
+
+    def test_states_of_running_process_service_and_window(self):
+        self.change(service="active", client_running=True)
+        view = self.run_cli("--role", "both", "--non-interactive")
+        self.assertIn("Polaris user service: active.", view)
+        self.assertIn("Nova process: running", view)
+        self.assertIn("branch and window unknown", view)
+        self.assertIn("pairing readiness were not checked", view)
+        self.assertFalse(any(c[0] == "systemctl" or c[:2] == ["flatpak", "run"]
+                             for c in self.records("effects")))
+        self.assertTrue(all(c[1] == "-n" for c in self.records("privilege")))
+
+    def test_other_origin_left_alone(self):
+        self.run_cli("--role", "client")
+        refs = self.state["refs"]
+        refs[APP + "stable"][0] = "another-source"
+        self.change(refs=refs)
+        offset = len(self.records("effects"))
+        self.assertIn("another origin", self.run_cli("--role", "client", status=1))
+        self.assertIn("another origin", self.run_cli("--role", "client", "--uninstall", "--yes", status=1))
+        self.assertEqual(offset, len(self.records("effects")))
+
+    def test_host_setup_warning_and_user_service_unknown(self):
+        self.change(fail=["polaris", "--setup-host"])
+        (self.bin / "systemctl").unlink()
+        text = self.run_cli()
+        self.assertIn("Host setup did not finish", text)
+        self.assertIn("Installed Polaris", text)
+        self.assertIn("Polaris user service: unknown.", text)
+
+    def test_unattended_channel_without_client_refuses(self):
+        self.assertIn("--channel requires", self.run_cli("--channel", "beta", status=1))
+        self.no_changes()
+
+    def test_review_changes_while_waiting_for_apply(self):
+        def external_upgrade():
+            self.change(packages={"unrelated": "7", "polaris": "old", "polaris-kms": "old"})
+
+        view = self.terminal([(CHOOSER, "1\n"), (REVIEW, "a\n", external_upgrade), (REVIEW, "q\n")])
+        self.assertIn("The plan changed.", view)
+        self.assertIn("dnf upgrade -y polaris polaris-kms", view)
+        self.no_changes()
+
+    def test_temp_path_words_match_real_command_arguments(self):
+        temp = self.case / "player's temp"
+        temp.mkdir()
+        self.env["TMPDIR"] = str(temp)
+        view = self.run_cli("--role", "client", "--dry-run")
+        shown = next(line.split("$ ", 1)[1] for line in view.splitlines() if "$ curl " in line)
+        words = shlex.split(shown)
+        self.assertEqual(words[words.index("--output") + 1], str(temp / "nova-install.XXXXXX/nova.flatpakrepo"))
+        self.assertIn("Installed Nova stable", self.run_cli("--role", "client"))
+        self.assertTrue(all(p.name.startswith("polaris-install-") for p in temp.iterdir()))
+
+    def test_no_supported_role_exits_without_keyboard(self):
+        self.change(arch="riscv64")
+        view = self.terminal([], status=1)
+        self.assertIn("No supported role", view)
+        self.assertNotIn("Choose a role", view)
+        self.no_changes()
+
+    def test_eof_cancels_review(self):
+        view = self.terminal([(CHOOSER, "1\n"), (REVIEW, "\x04")])
+        self.assertIn("Nothing was changed.", view)
+        self.no_changes()
+
+    def test_arch_install_upgrade_and_reboot_before_setup(self):
+        self.os_file.write_text("ID=arch\n")
+        self.change(kernel_missing=True)
+        view = self.run_cli()
+        self.assertIn("Reboot first", view)
+        self.assertIn(["pacman", "-Syu", "--noconfirm", "--needed", "polaris"], self.records("effects"))
+        self.assertNotIn(["polaris", "--setup-host"], self.records("effects"))
+        self.run_cli("--no-setup")
+        self.assertIn(["pacman", "-Syu", "--noconfirm"], self.records("effects"))
+
+    def test_quit_with_plain_output_and_reduced_motion(self):
+        self.env.update(TERM="xterm-256color", LANG="en_US.UTF-8", LC_ALL="en_US.UTF-8")
+        view = self.terminal([(CHOOSER, "q\n")], args=["--plain", "--reduced-motion"])
+        self.assertNotIn("\x1b", view)
+        self.assertNotIn("\r", view)
+        self.no_changes()
+
+    def test_reduced_motion_preserves_keyboard_and_static_progress(self):
+        self.env.update(TERM="xterm", LANG="en_US.UTF-8", LC_ALL="en_US.UTF-8")
+        view = self.terminal([(CHOOSER, "1\n"), (REVIEW, "a\n")], args=["--reduced-motion"])
+        self.assertNotIn("\r", view)
+        self.assertNotIn("\x1b[K", view)
+        self.assertIn("Installed Polaris", view)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--output", type=Path, help="new directory in which to retain each isolated case")
+    parser.add_argument("--shell", default="/bin/sh", help="POSIX sh to run the installer")
+    opts, tests = parser.parse_known_args()
+    INSTALL_SH = opts.shell
+    os.umask(0o077)
+    with tempfile.TemporaryDirectory() as temporary:
+        ROOT = opts.output or Path(temporary)
+        if opts.output:
+            ROOT.mkdir(mode=0o700)
+        unittest.main(argv=[sys.argv[0], "-v", "-f", *tests])
