@@ -117,6 +117,11 @@ elif tool == "rpm":
             sys.exit(1)
         if "--quiet" not in args:
             print(packages[args[-1]])
+    elif args == ["-qa", "--qf", "%{NEVRA}\\n", "polaris"]:
+        if state.get("rpm_read_error"):
+            sys.exit(2)
+        if "polaris" in packages:
+            print("polaris-" + packages["polaris"] + ".x86_64")
     elif args[:1] == ["-qa"]:
         print("\n".join(packages))
     elif args[0] == "--import":
@@ -144,14 +149,63 @@ elif tool == "polaris" and args == ["--setup-host"]:
     effect()
     print("Linux host setup complete.")
 elif tool == "rpm-ostree":
+    boot = {"checksum": "b" * 64, "booted": True, "staged": False, "osname": "default",
+            "unlocked": "none", "requested-packages": [], **state.get("boot_fields", {})}
+    staged = state.get("pending")
     if args == ["status", "--pending-exit-77"]:
-        sys.exit(state.get("ostree_status", 77 if state.get("pending") else 0))
-    if args[0] not in ("install", "uninstall"):
-        reject()
-    effect()
-    if args[0] == "uninstall" or "polaris" not in state["packages"]:
+        sys.exit(state.get("ostree_status", 77 if staged else 0))
+    if args == ["status", "--json"]:
+        if state.get("ostree_status"):
+            sys.exit(state["ostree_status"])
+        rows = ([staged] if staged else []) + [boot]
+        print(json.dumps(state.get("status_json", {"deployments": rows, "transaction": None})))
+    elif staged and args == ["db", "list", staged["checksum"]]:
+        print("ostree commit:", staged["checksum"])
+        for name, evr in state["pending_packages"].items():
+            if "-" not in evr:
+                evr += "-1"
+            print(f" {name}-{evr}.x86_64")
+    elif args == ["install", "--idempotent", "polaris"]:
+        effect()
+        parent = staged or boot
+        state["pending"] = {**parent, "booted": False, "staged": True, "checksum": "c" * 64,
+                            "base-checksum": parent.get("base-checksum", parent["checksum"]),
+                            "requested-packages": sorted(set(parent["requested-packages"]) | {"polaris"}),
+                            **state.get("stage_fields", {})}
+        state["pending_packages"] = {**state.get("pending_packages", state["packages"]),
+                                     "polaris": version, **state.get("layer_packages", {})}
+        if state.get("missing_staged_rpm"):
+            del state["pending_packages"]["polaris"]
+        save()
+    elif staged and args == ["db", "diff", "--format=json", boot["checksum"], staged["checksum"]]:
+        changes = []
+        before, after = state["packages"], state["pending_packages"]
+        for name in sorted(before.keys() | after.keys()):
+            if before.get(name) == after.get(name):
+                continue
+            details = {}
+            if name in before:
+                details["PreviousPackage"] = [name, before[name], "x86_64"]
+            if name in after:
+                details["NewPackage"] = [name, after[name], "x86_64"]
+            kind = 0 if name not in before else (1 if name not in after else 2)
+            changes.append([name, kind, details])
+        print(json.dumps({"ostree-commit-from": boot["checksum"], "ostree-commit-to": staged["checksum"],
+                          "pkgdiff": changes, **state.get("diff_fields", {})}))
+        if state.get("switch_after_diff"):
+            staged["checksum"] = "e" * 64
+            save()
+    elif staged and args == ["apply-live", "--target", staged["checksum"]]:
+        effect()
+        state["packages"] = {**state["pending_packages"], **state.get("live_packages", {})}
+        state["boot_fields"] = {**boot, "live-replaced": staged["checksum"], "unlocked": "transient"}
+        save()
+    elif args[0] == "uninstall":
+        effect()
         state["pending"] = True
-    save()
+        save()
+    else:
+        reject()
 elif tool == "pacman":
     if args[:1] == ["-Q"]:
         if args[1] not in state["packages"]:

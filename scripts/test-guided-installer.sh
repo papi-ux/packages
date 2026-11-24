@@ -23,6 +23,7 @@ for tool in gpg rpmkeys python3; do
   }
 done
 python3 -I scripts/test-installer-roles.py
+python3 -I scripts/test-ostree-completion.py
 fixture_dir="$(mktemp -d "${TMPDIR:-/tmp}/polaris-installer-fixture.XXXXXX")"
 # The key cases start a gpg-agent under the fixture directory; stop it with it.
 trap 'GNUPGHOME="$fixture_dir/gnupg" gpgconf --kill all >/dev/null 2>&1 || true; rm -rf -- "$fixture_dir"' EXIT
@@ -36,6 +37,10 @@ mkdir "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME"
 cat > "$fixture_dir/bin/rpm" <<'STUB'
 #!/bin/sh
 printf '%s\n' "rpm $*" >> "$INSTALLER_COMMANDS"
+if [ "$1" = -qa ] && [ "$4" = polaris ]; then
+  [ ! -e "${INSTALLED_MARKER:-/nonexistent}" ] || printf 'polaris-9.8.7-1.x86_64\n'
+  exit 0
+fi
 if [ "$1" = -q ]; then
   for last; do :; done
   [ "$last" = polaris ] && [ -e "${INSTALLED_MARKER:-/nonexistent}" ] || exit 1
@@ -88,16 +93,27 @@ printf '%s\n' "dnf $*" >> "$INSTALLER_COMMANDS"
 [ -z "${TOOL_STATUS:-}" ] || exit "$TOOL_STATUS"
 touch "$INSTALLED_MARKER"
 STUB
-# rpm-ostree status --pending-exit-77 answers 77, a deployment waiting for the
-# next boot, unless NOTHING_PENDING is set.
+# The layer belongs to the next deployment until apply-live makes its RPM visible.
 cat > "$fixture_dir/bin/rpm-ostree" <<'STUB'
 #!/bin/sh
 printf '%s\n' "rpm-ostree $*" >> "$INSTALLER_COMMANDS"
-if [ "$1" = status ]; then
-  [ -z "${NOTHING_PENDING:-}" ] && grep -q '^rpm-ostree install ' "$INSTALLER_COMMANDS" && exit 77
-  exit 0
-fi
-[ -n "${INSTALLED_MARKER:-}" ] || exit 99
+boot=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+next=cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+case "$*" in
+  'status --json')
+    printf '{"transaction":null,"deployments":['
+    if [ -z "${NOTHING_PENDING:-}" ] && grep -q '^rpm-ostree install ' "$INSTALLER_COMMANDS"; then
+      printf '{"osname":"default","staged":true,"booted":false,"checksum":"%s","base-checksum":"%s","requested-packages":["polaris"]},' "$next" "$boot"
+    fi
+    printf '{"osname":"default","booted":true,"staged":false,"checksum":"%s","unlocked":"none","requested-packages":[]}]}\n' "$boot" ;;
+  "db list $next")
+    printf 'ostree commit: %s\n polaris-9.8.7-1.x86_64\n' "$next" ;;
+  "db diff --format=json $boot $next")
+    printf '{"ostree-commit-from":"%s","ostree-commit-to":"%s","pkgdiff":[["polaris",0,{"NewPackage":["polaris","9.8.7-1","x86_64"]}]]}\n' "$boot" "$next" ;;
+  'install --idempotent polaris') [ -n "${INSTALLED_MARKER:-}" ] ;;
+  "apply-live --target $next") touch "$INSTALLED_MARKER" ;;
+  *) exit 99 ;;
+esac
 STUB
 cat > "$fixture_dir/bin/pacman" <<'STUB'
 #!/bin/sh
@@ -129,6 +145,7 @@ STUB
 cat > "$fixture_dir/bin/sudo" <<'STUB'
 #!/bin/sh
 printf '%s\n' "sudo $*" >> "$INSTALLER_COMMANDS"
+while [ "${1:-}" = -n ] || [ "${1:-}" = -H ]; do shift; done
 exec "$@"
 STUB
 chmod +x "$fixture_dir/bin/"*
@@ -208,17 +225,17 @@ for release in 44 45 43 46 45.1; do
           [ "$(sed -n '/polaris\.repo will read:$/,/^ *\$ /p' "$fixture_dir/output" | sed '1d;$d' | sed 's/^        //')" != "$(cat "$fixture_dir/expected.repo")" ]; then
           fail "Fedora $release $setup route"
         fi
-        if [ "$setup" = no-setup ] && grep -E '^ +\$ (sudo -H )?polaris --setup-host$' "$fixture_dir/output"; then failures=$((failures+1)); fi
-        if [ "$setup" = default ] && [ "$distro" = fedora ] && ! grep -E '^ +\$ (sudo -H )?polaris --setup-host$' "$fixture_dir/output" >/dev/null; then failures=$((failures+1)); fi
-        if [ "$distro" = bazzite ] && ! grep -E '^ +\$ (sudo )?rpm-ostree install --idempotent polaris$' "$fixture_dir/output" >/dev/null; then failures=$((failures+1)); fi
+        if [ "$setup" = no-setup ] && grep -E '^ +\$ (sudo (-n )?-H )?polaris --setup-host$' "$fixture_dir/output"; then failures=$((failures+1)); fi
+        if [ "$setup" = default ] && [ "$distro" = fedora ] && ! grep -E '^ +\$ (sudo (-n )?-H )?polaris --setup-host$' "$fixture_dir/output" >/dev/null; then failures=$((failures+1)); fi
+        if [ "$distro" = bazzite ] && ! grep -E '^ +\$ (sudo (-n )?)?rpm-ostree install --idempotent polaris$' "$fixture_dir/output" >/dev/null; then failures=$((failures+1)); fi
         # The dry run shows the check, in order: download, read, list, then the
         # import of that same file, keeping it, and the repository file.
         download="$(line_of '^ +\$ curl .* --output [^ ]*/polaris\.gpg https://repo\.papi-ux\.com/polaris\.gpg$')"
         read_key="$(line_of '^ +\$ rpmkeys --root [^ ]+ --noplugins --import [^ ]*/polaris\.gpg$')"
         list_keys="$(line_of '^ +\$ rpmkeys --root [^ ]+ --noplugins --list$')"
-        import="$(line_of '^ +\$ (sudo )?rpm --import [^ ]*/polaris\.gpg$')"
-        keep="$(line_of "^ +\\$ (sudo )?install -D -m 0644 [^ ]*/polaris\\.gpg $key_path\$")"
-        repository="$(line_of '^ +\$ (sudo )?install -m 0644 [^ ]*/polaris\.repo /etc/yum\.repos\.d/polaris\.repo$')"
+        import="$(line_of '^ +\$ (sudo (-n )?)?rpm --import [^ ]*/polaris\.gpg$')"
+        keep="$(line_of "^ +\\$ (sudo (-n )?)?install -D -m 0644 [^ ]*/polaris\\.gpg $key_path\$")"
+        repository="$(line_of '^ +\$ (sudo (-n )?)?install -m 0644 [^ ]*/polaris\.repo /etc/yum\.repos\.d/polaris\.repo$')"
         # rpm --import cannot write on an ostree host, whose rpm database is under the
         # read-only /usr; rpm-ostree reads the kept key through gpgkey= instead. So a
         # Bazzite run shows no import, and keeps the key straight after the check.
@@ -239,7 +256,7 @@ for release in 44 45 43 46 45.1; do
           fail "Fedora $release refused before trust changes"
         fi ;;
     esac
-    if grep -Ev '^rpm -q |^rpm-ostree status --pending-exit-77$' "$INSTALLER_COMMANDS"; then failures=$((failures+1)); fi
+    if grep -Ev '^rpm -q |^rpm -qa --qf %\{NEVRA\}\\n polaris$|^rpm-ostree status --json$' "$INSTALLER_COMMANDS"; then failures=$((failures+1)); fi
     if [ -n "$(find "${TMPDIR:-/tmp}" -maxdepth 1 -name 'polaris-key.XXXXXX' 2>/dev/null)" ]; then
       fail "a dry run created the placeholder key directory"
     fi
@@ -296,11 +313,21 @@ for distro in fedora bazzite; do
     case "$key" in rerun|pinned-relative) served=pinned ;; *) served="$key" ;; esac
     (cd "$fixture_dir" && KEY_FIXTURE="$fixture_dir/$served.asc" TMPDIR="$key_tmpdir" \
       sh "$fixture_dir/install-key.sh" --no-setup) > "$fixture_dir/output" 2>&1 || result=$?
-    key_download="$(grep -E '^(sudo )?curl .*/polaris\.gpg$' "$INSTALLER_COMMANDS" || true)"
+    if [ "$distro/$key" = bazzite/rerun ]; then
+      if [ "$result" != 0 ] || ! grep -F 'polaris-9.8.7-1.x86_64 installed on this boot' "$fixture_dir/output" >/dev/null ||
+        grep -Ev '^rpm -qa --qf %\{NEVRA\}\\n polaris$|^rpm-ostree status --json$' "$INSTALLER_COMMANDS"; then
+        fail 'bazzite rerun: already installed on this boot, no package writes'
+      fi
+      no_log_check "$distro $key" "$TMPDIR_FOR_KEYS"
+      checked=$((checked+1))
+      printf 'checked %s on bazzite 45 (exit %s)\n' "$key" "$result"
+      continue
+    fi
+    key_download="$(grep -E '^(sudo (-n )?)?curl .*/polaris\.gpg$' "$INSTALLER_COMMANDS" || true)"
     if [ "$(printf '%s\n' "$key_download" | grep -c .)" != 1 ]; then
       fail "$distro $key: polaris.gpg downloaded exactly once"
     fi
-    if grep -E 'polaris\.repo$|polaris\.conf$' "$INSTALLER_COMMANDS" | grep -E '^(sudo )?curl '; then
+    if grep -E 'polaris\.repo$|polaris\.conf$' "$INSTALLER_COMMANDS" | grep -E '^(sudo (-n )?)?curl '; then
       fail "$distro $key: the served repository file is never fetched"
     fi
     if [ -n "$(find "$TMPDIR_FOR_KEYS" -mindepth 1 -maxdepth 1 -name 'polaris-key.*')" ]; then
@@ -338,8 +365,9 @@ for distro in fedora bazzite; do
         if [ "$distro" = bazzite ] && ! grep -Fx 'rpm-ostree install --idempotent polaris' "$INSTALLER_COMMANDS" >/dev/null; then
           fail "$distro $key: the run ends in rpm-ostree install"
         fi
-        if [ "$distro" = bazzite ] && ! grep -Fx 'Layered. Reboot to finish:  systemctl reboot' "$fixture_dir/output" >/dev/null; then
-          fail "$distro $key: with a deployment waiting, the run asks for the reboot"
+        if [ "$distro" = bazzite ] && { ! grep -F 'polaris-9.8.7-1.x86_64 installed on this boot' "$fixture_dir/output" >/dev/null ||
+          ! grep -Eq '^rpm-ostree apply-live --target c{64}$' "$INSTALLER_COMMANDS"; }; then
+          fail "$distro $key: apply only the signed staged commit and verify its booted RPM"
         fi
         ;;
       *)
@@ -355,7 +383,7 @@ for distro in fedora bazzite; do
         fi
         # Nothing was written: the only commands run are the installed-version
         # queries and the one download into the temporary directory.
-        if grep -Ev '^rpm -q |^rpm-ostree status --pending-exit-77$|^curl .* --output [^ ]*/polaris-key\.[^ /]*/polaris\.gpg https://repo\.papi-ux\.com/polaris\.gpg$' "$INSTALLER_COMMANDS" ||
+        if grep -Ev '^rpm -q |^rpm -qa --qf %\{NEVRA\}\\n polaris$|^rpm-ostree status --json$|^curl .* --output [^ ]*/polaris-key\.[^ /]*/polaris\.gpg https://repo\.papi-ux\.com/polaris\.gpg$' "$INSTALLER_COMMANDS" ||
           [ -e "$IMPORTED_KEY" ] || [ -e "$INSTALLED_MARKER" ] || [ -n "$(ls -A "$WRITTEN_DIR")" ]; then
           fail "$distro $key: nothing written"
         fi
@@ -370,9 +398,8 @@ for distro in fedora bazzite; do
   done
 done
 
-# An ostree host running Polaris from this deployment, where rpm-ostree install
-# --idempotent stages nothing: the run says so and asks for no reboot. With
-# nothing waiting and Polaris not installed, it stops instead.
+# An installed RPM needs no transaction. An install that leaves neither a
+# staged RPM nor a booted RPM cannot finish host setup.
 for case_name in already-layered nothing-layered; do
   : > "$INSTALLER_COMMANDS"
   rm -f "$IMPORTED_KEY" "$WRITTEN_DIR"/*
@@ -380,20 +407,21 @@ for case_name in already-layered nothing-layered; do
   result=0
   (cd "$fixture_dir" && KEY_FIXTURE="$fixture_dir/pinned.asc" TMPDIR="$TMPDIR_FOR_KEYS" NOTHING_PENDING=1 \
     sh "$fixture_dir/install-key.sh" --no-setup) > "$fixture_dir/output" 2>&1 || result=$?
-  log_check "bazzite $case_name" "$TMPDIR_FOR_KEYS"
-  if ! grep -Fx 'rpm-ostree install --idempotent polaris' "$INSTALLER_COMMANDS" >/dev/null ||
-    ! grep -Fx 'rpm-ostree status --pending-exit-77' "$INSTALLER_COMMANDS" >/dev/null ||
-    grep -F 'Reboot to finish' "$fixture_dir/output"; then
-    fail "bazzite $case_name: the run asks rpm-ostree whether a deployment waits, and asks for no reboot"
+  if ! grep -Fx 'rpm-ostree status --json' "$INSTALLER_COMMANDS" >/dev/null; then
+    fail "bazzite $case_name: read the deployment status"
   fi
-  if [ "$case_name" = already-layered ] &&
-    { [ "$result" != 0 ] ||
-      ! grep -Fx 'Polaris 9.8.7-1 was already layered, and rpm-ostree changed nothing.' "$fixture_dir/output" >/dev/null ||
-      ! grep -Fx 'Upgrades come with the system:  sudo rpm-ostree upgrade' "$fixture_dir/output" >/dev/null; }; then
-    fail "bazzite $case_name: a second run says nothing changed"
-  elif [ "$case_name" = nothing-layered ] &&
-    { [ "$result" = 0 ] || ! grep -F 'no deployment waits for the next boot and Polaris' "$fixture_dir/output" >/dev/null; }; then
-    fail "bazzite $case_name: the run stops when nothing was layered"
+  if [ "$case_name" = already-layered ]; then
+    no_log_check "bazzite $case_name" "$TMPDIR_FOR_KEYS"
+    if [ "$result" != 0 ] || ! grep -F 'polaris-9.8.7-1.x86_64 installed on this boot' "$fixture_dir/output" >/dev/null ||
+      grep -E '^rpm-ostree (install|apply-live)' "$INSTALLER_COMMANDS"; then
+      fail "bazzite $case_name: a second run keeps the installed package"
+    fi
+  else
+    log_check "bazzite $case_name" "$TMPDIR_FOR_KEYS"
+    if [ "$result" = 0 ] || ! grep -F 'without a verified staged Polaris RPM' "$fixture_dir/output" >/dev/null ||
+      grep -E '^rpm-ostree apply-live' "$INSTALLER_COMMANDS"; then
+      fail "bazzite $case_name: the run stops when nothing was layered"
+    fi
   fi
   checked=$((checked+1))
   printf 'checked %s on bazzite 45 (exit %s)\n' "$case_name" "$result"
@@ -450,7 +478,7 @@ for case_name in fresh rerun old-script-host reformatted never trustall extra-ne
         fail "arch $case_name: a section that does not match is refused before anything is trusted"
       fi ;;
   esac
-  if grep -E '^(sudo )?curl .*polaris\.conf$' "$INSTALLER_COMMANDS"; then
+  if grep -E '^(sudo (-n )?)?curl .*polaris\.conf$' "$INSTALLER_COMMANDS"; then
     fail "arch $case_name: the served section is never fetched"
   fi
   case "$case_name" in
@@ -547,6 +575,12 @@ cr="$(printf '\r')"
 # The terminal output with the pty's line endings made plain: what is left of
 # each line after its last carriage return, which is what stays on screen.
 screen_text() { sed "s/$cr\$//" "$fixture_dir/raw" | sed "s/.*$cr//" | sed "s/$esc\\[[0-9;]*[mK]//g"; }
+admin_prefix=""
+setup_prefix=""
+if [ "$(id -u)" -ne 0 ]; then
+  admin_prefix="sudo -n "
+  setup_prefix="sudo -n -H "
+fi
 presentation() { checked=$((checked+1)); printf 'checked presentation %s (exit %s)\n' "$1" "$result"; }
 
 # Without a terminal: plain ASCII lines, no escape sequences, the tool output in
@@ -561,7 +595,7 @@ if [ "$result" != 0 ] || grep -q "[$esc$cr]" "$fixture_dir/output" ||
   [ "$(grep -c '^      done  ' "$fixture_dir/output")" != 4 ] ||
   ! grep -Fx '      done  Polaris 9.8.7-1 installed (27 packages, 58 MiB); 1 warning in the log' "$fixture_dir/output" >/dev/null ||
   ! grep -Fx '      done  host setup finished' "$fixture_dir/output" >/dev/null ||
-  ! grep -Fx '      $ polaris --setup-host' "$fixture_dir/output" >/dev/null ||
+  ! grep -Fx "      $ ${setup_prefix}polaris --setup-host" "$fixture_dir/output" >/dev/null ||
   grep -E 'Transaction Summary|Complete!|Linux host setup|Info:|isolation additionally need|Mirror Desktop' "$fixture_dir/output" ||
   ! grep -Fx 'Installed Polaris 9.8.7-1.' "$fixture_dir/output" >/dev/null ||
   ! grep -Fx '  Headless boot    sudo -H polaris --setup-host --enable-headless-boot' "$fixture_dir/output" >/dev/null ||
@@ -571,9 +605,9 @@ if [ "$result" != 0 ] || grep -q "[$esc$cr]" "$fixture_dir/output" ||
 fi
 log_check "presentation plain" "$TMPDIR"
 # The log keeps everything the screen left out, after the command that printed it.
-if ! grep -Fx '      $ dnf install -y polaris' "$fixture_dir/last.log" >/dev/null ||
+if ! grep -Fx "      $ ${admin_prefix}dnf install -y polaris" "$fixture_dir/last.log" >/dev/null ||
   ! grep -Fx 'Transaction Summary:' "$fixture_dir/last.log" >/dev/null ||
-  [ "$(grep -n -m 1 -F 'Transaction Summary:' "$fixture_dir/last.log" | cut -d: -f1)" -le "$(grep -n -m 1 -F '$ dnf install -y polaris' "$fixture_dir/last.log" | cut -d: -f1)" ] ||
+  [ "$(grep -n -m 1 -F 'Transaction Summary:' "$fixture_dir/last.log" | cut -d: -f1)" -le "$(grep -n -m 1 -F "$ ${admin_prefix}dnf install -y polaris" "$fixture_dir/last.log" | cut -d: -f1)" ] ||
   ! grep -F 'Client gamepad and keyboard/mouse seat isolation additionally need [papi]' "$fixture_dir/last.log" >/dev/null ||
   ! grep -F 'Mirror Desktop and Host Virtual Display' "$fixture_dir/last.log" >/dev/null ||
   ! grep -F 'Log out and back in, or reboot where lingering' "$fixture_dir/last.log" >/dev/null; then
@@ -603,7 +637,7 @@ result=0
 KEY_FIXTURE="$fixture_dir/pinned.asc" SETUP_OUTPUT="$fixture_dir/setup-output" SETUP_STATUS=3 \
   sh "$fixture_dir/install-key.sh" > "$fixture_dir/output" 2>&1 || result=$?
 if [ "$result" != 0 ] ||
-  ! grep -Fx '      failed  Host setup: polaris --setup-host exited with status 3' "$fixture_dir/output" >/dev/null ||
+  ! grep -Fx "      failed  Host setup: ${setup_prefix}polaris --setup-host exited with status 3" "$fixture_dir/output" >/dev/null ||
   ! grep -F '| Client gamepad and keyboard/mouse seat isolation additionally need [papi]' "$fixture_dir/output" >/dev/null ||
   ! grep -Fx '      Host setup did not finish. Polaris is installed; run this yourself:' "$fixture_dir/output" >/dev/null ||
   ! grep -Fx 'Installed Polaris 9.8.7-1.' "$fixture_dir/output" >/dev/null; then
@@ -621,7 +655,7 @@ result=0
 KEY_FIXTURE="$fixture_dir/pinned.asc" TOOL_OUTPUT="$fixture_dir/dnf-failure" TOOL_STATUS=7 \
   sh "$fixture_dir/install-key.sh" > "$fixture_dir/output" 2>&1 || result=$?
 if [ "$result" != 7 ] || [ -e "$INSTALLED_MARKER" ] ||
-  ! grep -Fx '      failed  Packages: dnf install -y polaris exited with status 7' "$fixture_dir/output" >/dev/null ||
+  ! grep -Fx "      failed  Packages: ${admin_prefix}dnf install -y polaris exited with status 7" "$fixture_dir/output" >/dev/null ||
   [ "$(grep -c '^      | ' "$fixture_dir/output")" != 30 ] ||
   ! grep -Fx '      | dnf fixture line 12' "$fixture_dir/output" >/dev/null ||
   grep -F 'dnf fixture line 11' "$fixture_dir/output" ||
@@ -660,12 +694,12 @@ for terminal in pipe pty; do
     screen_text > "$fixture_dir/output"
   fi
   if [ "$result" != 1 ] ||
-    ! grep -F 'failed  Packages: pacman -Syu --noconfirm --needed polaris exited with status 1' "$fixture_dir/output" >/dev/null ||
+    ! grep -F "failed  Packages: ${admin_prefix}pacman -Syu --noconfirm --needed polaris exited with status 1" "$fixture_dir/output" >/dev/null ||
     ! grep -F 'It answered these questions with their default:' "$fixture_dir/output" >/dev/null ||
     ! grep -F ':: libfoo and libfoo-git are in conflict. Remove libfoo-git? [y/N]' "$fixture_dir/output" >/dev/null ||
     ! grep -F 'error: unresolvable package conflicts detected' "$fixture_dir/output" >/dev/null ||
     ! grep -F 'polaris install: pacman stopped, for the reason printed above. It ran' "$fixture_dir/output" >/dev/null ||
-    ! grep -Fx '  pacman -Syu polaris' "$fixture_dir/output" >/dev/null ||
+    ! grep -Fx "  ${admin_prefix}pacman -Syu polaris" "$fixture_dir/output" >/dev/null ||
     ! grep -Fx '[polaris]' "$fixture_dir/pacman.conf" >/dev/null; then
     fail "presentation: pacman's --noconfirm stop reaches the user ($terminal)"
   fi
@@ -761,6 +795,12 @@ for family in fedora arch; do
     fi
     missing_command=''
     for command_line in "${expected[@]}"; do
+      case "$command_line" in
+        'polaris --setup-host') command_line="$setup_prefix$command_line" ;;
+        'curl -fsSL '*) command_line="${command_line/pacman-key/${admin_prefix}pacman-key}" ;;
+        'curl '*|'rpmkeys '*) ;;
+        *) command_line="$admin_prefix$command_line" ;;
+      esac
       grep -qE "^ +\\$ $command_line\$" "$fixture_dir/output" || missing_command="$command_line"
     done
     if [ "$result" != 0 ] || [ -n "$missing_command" ] ||

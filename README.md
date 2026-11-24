@@ -105,7 +105,7 @@ and manual guides. Type a role number and press Enter.
 
 | Role | What Apply changes | What to open afterwards |
 | --- | --- | --- |
-| Stream from this PC | The signed system package `polaris` and, if selected, host input setup. An installed `polaris-kms` stays in step on upgrade. | Start `polaris` in the desktop session and open its local web console. Approve the request from the playing device there. |
+| Stream from this PC | The signed system package `polaris` and, if selected, host input setup. An installed `polaris-kms` stays in step on upgrade. | On Bazzite with host setup selected, the installer starts Polaris and opens the local web console. On other hosts, start `polaris` in the desktop session. Approve the playing device in the console. |
 | Play on this device | The desktop user's signed Nova Stable or Beta Flatpak and KDE 6.10 runtime. | Run the displayed `flatpak run --user … --standalone` command and choose the streaming PC in Nova. |
 | Both on this PC | The reviewed host operation followed by the reviewed player operation. | The Polaris console manages the host. Nova opens the player. |
 
@@ -133,8 +133,20 @@ A dry run only reads local state and prints the plan.
 **Host support.** The published repository targets x86_64 Fedora 44/45,
 including compatible rpm-ostree deployments, and Arch/CachyOS. Arch installation
 includes a full system upgrade. An existing pending deployment must be settled
-before another Polaris transaction. The installer reports a newly staged layer
-separately from a package in the booted system.
+before another Polaris transaction.
+
+On Bazzite, choose **Stream from this PC** and **Apply**. For a compatible
+first install, the installer activates the package on the current boot, checks
+controller input, enables the desktop service, and opens the console after it
+answers. A first-time user creates their console login there. A returning user
+gets their existing console. The same curl command also finishes setup if
+Polaris is already installed.
+
+If an update needs a reboot, the installer offers to restart now or later.
+After you sign back in to the selected deployment, it resumes setup and opens
+the console. You can leave the screen locked during package installation.
+`--no-setup` installs the package only. Running the installer over SSH prints
+the console address for the desktop user.
 
 **Player support.** The signed desktop/Deck route needs x86_64 Linux and an
 existing Flatpak command. Run it as the player. It checks the publisher's

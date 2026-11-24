@@ -389,17 +389,133 @@ class RoleInstaller(unittest.TestCase):
         self.change(missing_app=True)
         self.assertIn("could not be verified", self.run_cli("--role", "client", status=1))
 
-    def test_ostree_install_and_pending_reboot(self):
-        self.change(ostree=True)
-        view = self.run_cli("--role", "both")
-        self.assertIn("Layered. Reboot to finish:", view)
+    def test_ostree_clean_install_is_live_and_signed(self):
+        self.change(ostree=True, layer_packages={"runtime": "1-1"})
+        view = self.run_cli("--role", "both", "--no-setup")
+        self.assertEqual(self.state["packages"].get("polaris"), "1.5.0-1")
+        self.assertEqual(self.state["packages"]["runtime"], "1-1")
+        effects = self.records("effects")
+        target = self.state["pending"]["checksum"]
+        self.assertEqual([cmd for cmd in effects if cmd[0] == "rpm-ostree"],
+                         [["rpm-ostree", "install", "--idempotent", "polaris"],
+                          ["rpm-ostree", "apply-live", "--target", target]])
+        self.assertLess(effects.index(next(cmd for cmd in effects if cmd[-1] == "/etc/yum.repos.d/polaris.repo")),
+                        effects.index(["rpm-ostree", "install", "--idempotent", "polaris"]))
+        repo = (self.case / "polaris.repo").read_text().splitlines()
+        self.assertIn("gpgcheck=1", repo)
+        self.assertIn("repo_gpgcheck=1", repo)
+        self.assertIn("gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-polaris", repo)
         self.assertIn("Installed Nova stable", view)
-        self.assertNotIn("Installed Polaris", view)
-        self.assertNotIn(["polaris", "--setup-host"], self.records("effects"))
-        self.assertFalse(any(cmd[:2] == ["rpm", "--import"] for cmd in self.records("effects")))
-        n = len(self.records("effects"))
+        self.assertIn("Package only", view)
+        self.assertNotIn(["polaris", "--setup-host"], effects)
+        self.assertFalse(any(cmd[:2] == ["rpm", "--import"] for cmd in effects))
+        self.assertTrue(all("flatpak" not in cmd for cmd in self.records("privilege")))
+        self.assertIn("installed on this boot", self.run_cli("--no-setup"))
         self.assertIn("already pending", self.run_cli("--uninstall", "--yes", status=1))
-        self.assertEqual(n, len(self.records("effects")))
+        self.assertEqual(effects, self.records("effects"))
+
+    def pending_update(self, packages):
+        self.change(ostree=True, pending_packages=packages, pending={
+            "booted": False, "staged": True, "osname": "default", "checksum": "d" * 64,
+            "base-checksum": "f" * 64, "requested-packages": ["player-layer"],
+            "requested-local-packages": ["local-tool-7-1.x86_64"],
+        })
+
+    def test_ostree_pending_update_is_kept_and_layered_offline(self):
+        self.pending_update({"unrelated": "8", "player-layer": "1", "local-tool": "7-1"})
+        view = self.run_cli("--no-setup")
+        self.assertIn("staged for the next boot", view)
+        self.assertNotIn("polaris", self.state["packages"])
+        self.assertEqual(self.state["pending_packages"],
+                         {"polaris": "1.5.0-1", "unrelated": "8", "player-layer": "1", "local-tool": "7-1"})
+        self.assertEqual(self.state["pending"]["base-checksum"], "f" * 64)
+        self.assertEqual(self.state["pending"]["requested-packages"], ["player-layer", "polaris"])
+        self.assertEqual(self.state["pending"]["requested-local-packages"], ["local-tool-7-1.x86_64"])
+        self.assertEqual([cmd for cmd in self.records("effects") if cmd[0] == "rpm-ostree"],
+                         [["rpm-ostree", "install", "--idempotent", "polaris"]])
+        effects = self.records("effects")
+        self.assertIn("staged for the next boot", self.run_cli("--no-setup"))
+        self.assertEqual(self.records("effects"), effects)
+
+    def test_ostree_installed_and_staged_version_selection(self):
+        self.change(ostree=True, packages={"polaris": "1.4-1", "unrelated": "7"})
+        self.assertIn("polaris-1.4-1.x86_64 installed on this boot", self.run_cli("--no-setup"))
+        self.pending_update({"polaris": "1.5-1", "unrelated": "8"})
+        self.assertIn("polaris-1.5-1.x86_64 staged for the next boot", self.run_cli("--no-setup"))
+        self.no_changes()
+
+    def test_ostree_replacement_waits_for_reboot(self):
+        self.change(ostree=True, layer_packages={"unrelated": "8"})
+        self.assertIn("staged for the next boot", self.run_cli("--no-setup"))
+        self.assertNotIn("polaris", self.state["packages"])
+        self.assertIn("polaris", self.state["pending_packages"])
+        self.assertFalse(any(cmd[:2] == ["rpm-ostree", "apply-live"] for cmd in self.records("calls")))
+
+    def test_ostree_modified_boot_waits_for_reboot(self):
+        self.change(ostree=True, boot_fields={"unlocked": "hotfix"})
+        self.assertIn("staged for the next boot", self.run_cli("--no-setup"))
+        self.assertNotIn("polaris", self.state["packages"])
+        self.assertFalse(any(cmd[:2] == ["rpm-ostree", "apply-live"] for cmd in self.records("calls")))
+
+    def test_ostree_unverified_stage_stops_before_live(self):
+        self.change(ostree=True, missing_staged_rpm=True)
+        self.assertIn("without a verified staged Polaris RPM", self.run_cli("--role", "both", status=1))
+        self.assertNotIn("polaris", self.state["packages"])
+        self.assertNotIn(APP + "stable", self.state["refs"])
+        self.assertFalse(any(cmd[:2] == ["rpm-ostree", "apply-live"] for cmd in self.records("calls")))
+
+    def test_ostree_concurrent_package_request_stops_before_live(self):
+        self.change(ostree=True, stage_fields={"requested-packages": ["polaris", "other-layer"]})
+        self.assertIn("other package requests changed", self.run_cli(status=1))
+        self.assertFalse(any(cmd[:2] == ["rpm-ostree", "apply-live"] for cmd in self.records("calls")))
+
+    def test_ostree_wrong_diff_commit_stops_before_live(self):
+        self.change(ostree=True, diff_fields={"ostree-commit-to": "f" * 64})
+        self.assertIn("Could not identify a safe live target", self.run_cli(status=1))
+        self.assertFalse(any(cmd[:2] == ["rpm-ostree", "apply-live"] for cmd in self.records("calls")))
+
+    def test_ostree_changed_target_stops_before_live(self):
+        self.change(ostree=True, switch_after_diff=True)
+        self.assertIn("deployment changed before live apply", self.run_cli(status=1))
+        self.assertFalse(any(cmd[:2] == ["rpm-ostree", "apply-live"] for cmd in self.records("calls")))
+
+    def test_ostree_live_readback_mismatch_stops_setup_and_nova(self):
+        self.change(ostree=True, live_packages={"polaris": "other-2"})
+        view = self.run_cli("--role", "both", status=1)
+        self.assertIn("could not be verified", view)
+        self.assertIn("Nova was not attempted", view)
+        self.assertNotIn(["polaris", "--setup-host"], self.records("effects"))
+
+    def test_ostree_booted_rpm_query_failure_precedes_writes(self):
+        self.change(ostree=True, rpm_read_error=True)
+        self.assertIn("Deployment state is unknown", self.run_cli(status=1))
+        self.no_changes()
+
+    def test_ostree_ambiguous_boot_and_active_transactions_precede_writes(self):
+        boot = {"checksum": "b" * 64, "booted": True, "staged": False}
+        for status in ({"deployments": [boot, boot], "transaction": None},
+                       {"deployments": [boot], "transaction": ["Upgrade", "player", "/"]}):
+            with self.subTest(status=status):
+                self.change(ostree=True, status_json=status)
+                self.assertIn("Deployment state is unknown", self.run_cli(status=1))
+                self.no_changes()
+
+    def test_ostree_keyboard_review_explains_live_and_edits_setup(self):
+        self.change(ostree=True)
+        view = self.terminal([(CHOOSER, "1\n"), (REVIEW, "h\n"), (REVIEW, "q\n")])
+        self.assertIn("rpm-ostree apply-live --target", view)
+        self.assertIn("start the Polaris desktop service", view)
+        self.assertIn("Package only", view)
+        self.no_changes()
+
+    def test_ostree_new_pending_while_reviewing_requires_new_review(self):
+        self.change(ostree=True)
+        view = self.terminal([(CHOOSER, "1\n"),
+                              (REVIEW, "a\n", lambda: self.pending_update({"unrelated": "8"})),
+                              (REVIEW, "q\n")])
+        self.assertIn("The plan changed", view)
+        self.assertIn("Keep the pending deployment: " + "d" * 64, view)
+        self.no_changes()
 
     def test_ostree_remove_waits_for_reboot(self):
         self.change(ostree=True, packages={"polaris": "old", "unrelated": "7"})

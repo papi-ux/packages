@@ -404,6 +404,7 @@ key_dir=''
 nova_tmp=''
 phase=''
 host_result=''
+installer_restart_pending=0
 remove_key_dir() {
   [ -z "$key_dir" ] || rm -rf -- "$key_dir"
 }
@@ -500,6 +501,183 @@ fedora_repo_file() {
     "gpgkey=file://$KEY_PATH" 'metadata_expire=6h'
 }
 
+# Read one rpm-ostree snapshot. The first deployment is the boot default;
+# older entries below the booted one are rollbacks, never install targets.
+read_ostree_target() {
+  need python3
+  ostree_state="$(python3 -I - <<'PY'
+import hashlib
+import json
+import re
+import subprocess
+import sys
+
+def output(*cmd):
+    return subprocess.check_output(cmd, text=True)
+
+def checksum(value):
+    if not isinstance(value, str) or not re.fullmatch("[0-9a-f]{64}", value):
+        raise ValueError("invalid deployment checksum")
+    return value
+
+def polaris_rpm(packages):
+    matches = []
+    for package in packages:
+        name, version, release_arch = package.rsplit("-", 2)
+        if not name or not version or "." not in release_arch:
+            raise ValueError("incomplete RPM inventory entry")
+        if name == "polaris":
+            matches.append(package.replace("polaris-0:", "polaris-", 1))
+    if not matches:
+        return "-"
+    if len(matches) != 1 or not re.fullmatch(r"polaris-[\w.+:~^%]+-[\w.+~^%]+\.x86_64", matches[0]):
+        raise ValueError("ambiguous Polaris RPM identity")
+    return matches[0]
+
+try:
+    status = json.loads(output("rpm-ostree", "status", "--json"))
+    if status["transaction"] is not None:
+        raise ValueError("another rpm-ostree transaction is active")
+    deployments = status["deployments"]
+    boot, = [d for d in deployments if d["booted"] is True]
+    target = deployments[0]
+    waiting = target is not boot
+    if (any(type(d[k]) is not bool for d in deployments for k in ("staged", "booted"))
+            or [d for d in deployments if d["staged"]] != ([target] if waiting else [])
+            or (waiting and deployments[1] is not boot) or target["osname"] != boot["osname"]):
+        raise ValueError("cannot identify a single staged deployment for this boot")
+    if boot.get("live-inprogress") or target.get("finalization-locked"):
+        raise ValueError("a live change is in progress or the staged deployment is locked")
+    boot_id, target_id = checksum(boot["checksum"]), checksum(target["checksum"])
+    pristine = boot["unlocked"] == "none" and not boot.get("live-replaced")
+    # Querying all matching RPMs succeeds with zero rows for an absent package.
+    # A failed database read must never be interpreted as permission to install.
+    installed = output("rpm", "-qa", "--qf", "%{NEVRA}\\n", "polaris").splitlines()
+    live_rpm = polaris_rpm(installed)
+    if installed and live_rpm == "-":
+        raise ValueError("could not identify the booted Polaris RPM")
+    staged_rpm = "-"
+    if waiting:
+        # The unfiltered list reads package metadata from this immutable commit.
+        rows = output("rpm-ostree", "db", "list", target_id).splitlines()
+        if len(rows) < 2 or rows[0] != "ostree commit: " + target_id:
+            raise ValueError("could not read the staged RPM inventory")
+        staged_rpm = polaris_rpm(row.strip() for row in rows[1:])
+    # A layer may change only the Polaris request on the reviewed base. Keep
+    # other package requests, overrides and image origin bound to that review.
+    context = {k: v for k, v in target.items() if k.startswith(("requested-", "initramfs-")) or
+               k in ("osname", "origin", "container-image-reference", "regenerate-initramfs", "cliwrap")}
+    requested = target["requested-packages"]
+    if not isinstance(requested, list) or not all(isinstance(p, str) for p in requested):
+        raise ValueError("invalid package requests")
+    context["requested-packages"] = sorted(p for p in requested if p != "polaris")
+    context["base"] = checksum(target.get("base-checksum", target_id))
+    binding = hashlib.sha256(json.dumps(context, sort_keys=True).encode()).hexdigest()
+    print(boot_id, target_id if waiting else "-", live_rpm, staged_rpm,
+          int(pristine), int("polaris" in requested), binding)
+except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, IndexError) as exc:
+    sys.exit(f"Could not verify the rpm-ostree deployment: {exc}")
+PY
+)" || die 'Deployment state is unknown. Polaris installation stopped.'
+  read -r boot_checksum pending_checksum boot_rpm pending_rpm pristine_boot polaris_requested layer_base <<EOF
+$ostree_state
+EOF
+}
+
+# Use explicit commit arguments. Without both, db diff can compare a rollback
+# or emit a human-readable diff depending on deployment state and CLI version.
+ostree_live_plan() {
+  rpm_diff="$(rpm-ostree db diff --format=json "$boot_checksum" "$pending_checksum")" || return 1
+  printf '%s\n' "$rpm_diff" | python3 -I -c '
+import json, sys
+try:
+    diff = json.load(sys.stdin)
+    if (diff["ostree-commit-from"], diff["ostree-commit-to"]) != tuple(sys.argv[1:3]):
+        raise ValueError("unexpected diff endpoints")
+    changes = diff["pkgdiff"]
+    additions = []
+    for name, kind, details in changes:
+        if type(kind) is not int or kind not in (0, 1, 2, 3):
+            raise ValueError("unknown RPM change")
+        if kind == 0:
+            pkg, evr, arch = details["NewPackage"]
+            if pkg != name or "PreviousPackage" in details:
+                raise ValueError("invalid package addition")
+            additions.append(f"{pkg}-{evr}.{arch}")
+    if sys.argv[3] not in additions:
+        raise ValueError("the diff does not add the staged Polaris RPM")
+    print("live" if len(additions) == len(changes) else "reboot")
+except (ValueError, TypeError, KeyError) as exc:
+    sys.exit(f"Could not verify the staged package changes: {exc}")
+' "$boot_checksum" "$pending_checksum" "$pending_rpm"
+}
+
+complete_ostree_package() {
+  if [ "$1" = now ]; then
+    host_result="$boot_rpm installed on this boot"
+  else
+    host_result="$pending_rpm staged for the next boot"
+  fi
+  say "Polaris: $host_result."
+  if [ "$run_setup" -eq 0 ]; then
+    say 'Package only. Host setup and desktop startup are skipped.'
+    return 0
+  fi
+  step 4 'Host setup'
+  finish_ostree_host "$@" || exit "$?"
+}
+
+layer_ostree_package() {
+  step 3 'Packages' 'layering Polaris'
+  reviewed_state="$ostree_state"
+  if [ "$dry_run" -eq 0 ]; then
+    read_ostree_target
+    [ "$ostree_state" = "$reviewed_state" ] || die 'The deployment changed before layering. Review the installer again.'
+  fi
+  before_boot="$boot_checksum" before_pending="$pending_checksum" before_base="$layer_base" before_pristine="$pristine_boot"
+  sudo_run_live rpm-ostree install --idempotent polaris
+  if [ "$dry_run" -eq 1 ]; then
+    if [ "$before_pending" = - ] && [ "$pristine_boot" -eq 1 ]; then
+      note 'For additions only, apply the verified staged commit to this boot:'
+      show_command "${SUDO:+$SUDO }rpm-ostree apply-live --target <verified staged checksum>"
+      note 'Verify that the installed Polaris RPM matches the staged RPM.'
+    else
+      note 'Keep the pending changes for the next boot.'
+    fi
+    [ "$run_setup" -eq 1 ] || return 0
+    step 4 'Host setup'
+    finish_ostree_host now || exit "$?"
+    return
+  fi
+
+  read_ostree_target
+  [ "$before_boot" = "$boot_checksum" ] && [ "$before_base" = "$layer_base" ] ||
+    die 'The base image or other package requests changed during layering. Review the pending deployment before continuing.'
+  [ "$pending_checksum" != - ] && [ "$pending_rpm" != - ] && [ "$polaris_requested" -eq 1 ] ||
+    die 'The layering transaction returned without a verified staged Polaris RPM.'
+  step_done "$pending_rpm staged"
+  if [ "$boot_rpm" = "$pending_rpm" ]; then
+    complete_ostree_package now
+    return
+  fi
+  if [ "$before_pending" = - ] && [ "$before_pristine" -eq 1 ] && [ "$pristine_boot" -eq 1 ] && [ "$boot_rpm" = - ]; then
+    live_plan="$(ostree_live_plan)" || die 'Could not identify a safe live target. The deployment was kept for inspection.'
+    if [ "$live_plan" = live ]; then
+      verified_state="$ostree_state" verified_commit="$pending_checksum" verified_rpm="$pending_rpm"
+      read_ostree_target
+      [ "$ostree_state" = "$verified_state" ] || die 'The staged deployment changed before live apply. Review the installer again.'
+      sudo_run_live rpm-ostree apply-live --target "$verified_commit"
+      read_ostree_target
+      [ "$boot_checksum" = "$before_boot" ] && [ "$pending_checksum" = "$verified_commit" ] &&
+        [ "$boot_rpm" = "$verified_rpm" ] || die "Live apply returned, but the booted system and staged $verified_rpm could not be verified."
+      complete_ostree_package now
+      return
+    fi
+    note 'The transaction also replaces or removes packages. It takes effect on the next boot.'
+  fi
+  complete_ostree_package after-reboot "$pending_checksum"
+}
+
 install_fedora() {
   need curl
   # dnf offers the key from gpgkey= and waits for an answer. A script cannot
@@ -531,46 +709,8 @@ install_fedora() {
   sudo_run install -m 0644 "$key_root/polaris.repo" /etc/yum.repos.d/polaris.repo
   step_done 'written'
   if [ "$ostree" -eq 1 ]; then
-    step 3 'Packages' 'layering Polaris'
-    # A second run finds polaris already requested, which rpm-ostree install
-    # refuses ("Package/capability 'polaris' is already requested") unless told
-    # that is fine. rpm-ostree upgrade moves it on from there.
-    sudo_run_live rpm-ostree install --idempotent polaris
-    # On a host already running Polaris from this deployment, that stages
-    # nothing, so asking for a reboot would not be true. status exits 77 when a
-    # deployment waits for the next boot, whoever staged it.
-    if [ "$dry_run" -eq 1 ]; then
-      step 4 'Host setup'
-      step_skipped 'check for a pending deployment after layering'
-      note 'If a new deployment is staged, reboot before starting Polaris.'
-      return 0
-    fi
-    deployment_status
-    if [ "$pending" -eq 1 ]; then
-      host_result='layer staged; reboot required'
-      step_done 'layered, for the next boot'
-      step 4 'Host setup'
-      step_skipped 'wait for the new deployment'
-      say ''
-      say 'Layered. Reboot to finish:  systemctl reboot'
-      if [ "$run_setup" -eq 1 ]; then say 'After the reboot, run:      sudo -H polaris --setup-host'; fi
-    elif [ -n "$installed_before" ]; then
-      host_result="already installed $installed_before"
-      step_done 'already layered; nothing changed'
-      step 4 'Host setup'
-      step_skipped 'nothing was layered, so nothing waits for a reboot'
-      say ''
-      say "Polaris $installed_before was already layered, and rpm-ostree changed nothing."
-      [ "$run_setup" -eq 0 ] || say 'If host setup has not run yet:  sudo -H polaris --setup-host'
-      say 'Upgrades come with the system:  sudo rpm-ostree upgrade'
-    else
-      die "rpm-ostree finished, but no deployment waits for the next boot and Polaris
-is not installed. Its output${log_file:+, in the log,} says why."
-    fi
-    say 'Manage this host - open Polaris: start polaris in your desktop session, then open https://localhost:47990/'
-    if [ "$pending" -eq 0 ]; then host_service_state; fi
-    say 'Browser window and pairing readiness were not checked.'
-    return 0
+    layer_ostree_package
+    return
   fi
   # dnf5 install only checks that an installed package is present, so a host on
   # an older Polaris stays on it however new the repository is: a run over a
@@ -1254,6 +1394,251 @@ manage_nova() {
   say 'Choose your streaming PC in Nova. The installer did not open a window or test pairing.'
 }
 
+# Keep the same completion code for this boot and the next desktop login.
+# The original script may have arrived through curl and have no pathname.
+finish_ostree_host() {
+  if [ "$dry_run" -eq 1 ]; then
+    note 'Set up input, start the Polaris desktop service and check its local console.'
+    note 'If a reboot is needed, finish automatically at the next desktop login.'
+    return 0
+  fi
+  if [ -z "$key_dir" ]; then
+    key_dir="$(mktemp -d)" || die 'Could not prepare host setup.'
+  fi
+  finish_program="$key_dir/finish-host.py"
+  cat > "$finish_program" <<'POLARIS_FINISH'
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+POLARIS = "/usr/bin/polaris"
+UNIT = "polaris.service"
+MARKER = "X-Polaris-Installer=true"
+DEPLOYMENT = "X-Polaris-Deployment="
+home = Path.home()
+user_config = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
+user_state = Path(os.environ.get("XDG_STATE_HOME") or home / ".local/state") / "polaris-installer"
+desktop = user_config / "autostart" / "com.papiux.PolarisInstaller.desktop"
+helper = user_state / "finish-host.py"
+mode, target, guided = sys.argv[1:4]
+log_path = sys.argv[4] if len(sys.argv) > 4 else ""
+interactive = guided == "1"
+
+
+def run(*args, check=True):
+    result = subprocess.run(args, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if check and result.returncode:
+        raise RuntimeError(result.stdout.strip() or f"{args[0]} exited with status {result.returncode}")
+    return result
+
+
+def atomic_write(path, data, permissions):
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as temp:
+        try:
+            temp.write(data)
+            temp.flush()
+            os.fchmod(temp.fileno(), permissions)
+            os.replace(temp.name, path)
+        finally:
+            Path(temp.name).unlink(missing_ok=True)
+
+
+def queued_target():
+    if desktop.is_file():
+        lines = desktop.read_text().splitlines()
+        if MARKER in lines:
+            return next((line[len(DEPLOYMENT):] for line in lines if line.startswith(DEPLOYMENT)), None)
+    return None
+
+
+def clear_login_job(completed):
+    if queued_target() == completed:
+        desktop.unlink()
+        helper.unlink(missing_ok=True)
+
+
+def queue_for_login(deployment):
+    if desktop.exists() and queued_target() is None:
+        raise RuntimeError(f"A different desktop entry already exists at {desktop}.")
+    if any(ord(ch) < 32 for ch in str(helper)):
+        raise ValueError("The desktop state directory contains a control character.")
+    atomic_write(helper, Path(__file__).read_bytes(), 0o700)
+    # Desktop Entry Exec quoting is processed after general string escapes.
+    argument = "".join("\\" + ch if ch in ('"', "\\", "$", chr(96)) else ch for ch in str(helper))
+    argument = argument.replace("\\", "\\\\").replace("%", "%%")
+    entry = ("[Desktop Entry]\nType=Application\nName=Finish Polaris Setup\n"
+             f'Exec=/usr/bin/python3 -I "{argument}" login {deployment} 1\n'
+             f"Terminal=true\n{MARKER}\n{DEPLOYMENT}{deployment}\n")
+    atomic_write(desktop, entry.encode(), 0o600)
+    if deployment == "desktop":
+        print("Polaris will finish setup at your next desktop login.")
+    else:
+        print("Restart when you are ready. Polaris will finish setup when you sign back in.")
+
+
+def setup_input():
+    result = run(POLARIS, "--setup-host", check=False)
+    if result.returncode == 0:
+        return result.stdout
+    if os.geteuid() == 0 or "host setup requires root" not in result.stdout.lower():
+        raise RuntimeError(result.stdout.strip() or "Polaris could not check host input.")
+    print("Applying the packaged input rules.", flush=True)
+    sudo = ["sudo"] if interactive else ["sudo", "-n"]
+    return run(*sudo, "-H", POLARIS, "--setup-host").stdout
+
+
+def console_port():
+    config = user_config / "polaris" / "polaris.conf"
+    if config.is_file():
+        with config.open(errors="replace") as stream:
+            for line in stream:
+                match = re.fullmatch(r"\s*port\s*=\s*(\d+)\s*(?:#.*)?", line.rstrip())
+                if match and 1024 <= int(match[1]) <= 65534:
+                    return int(match[1]) + 1
+    return 47990
+
+
+def console_ready(port):
+    # Polaris generates its own host certificate. This unauthenticated
+    # readiness request stays on loopback and never follows redirects.
+    listeners = run("ss", "-H", "-ltnp", f"sport = :{port}", check=False)
+    packaged = (Path(POLARIS), Path("/usr/libexec/polaris/polaris-kms"))
+    polaris_listeners = []
+    for line in listeners.stdout.splitlines():
+        fields = line.split()
+        if len(fields) < 5:
+            continue
+        for pid in re.findall(r"\bpid=(\d+)", line):
+            try:
+                exe = Path(f"/proc/{pid}/exe").resolve(strict=True)
+                if any(binary.is_file() and binary.resolve() == exe for binary in packaged):
+                    polaris_listeners.append(fields[3].rsplit(":", 1)[0])
+            except OSError:
+                continue
+    for address, binds in (("127.0.0.1", ("*", "0.0.0.0", "127.0.0.1")),
+                           ("[::1]", ("*", "[::]", "[::1]"))):
+        if not any(bind in binds for bind in polaris_listeners):
+            continue
+        url = f"https://{address}:{port}/api/configLocale"
+        response = run("curl", "--disable", "--noproxy", "*", "--insecure", "--fail",
+                       "--silent", "--max-time", "1", "--max-filesize", "4096", url, check=False)
+        if response.returncode == 0:
+            try:
+                data = json.loads(response.stdout)
+            except ValueError:
+                continue
+            if isinstance(data, dict) and data.get("status") is True and isinstance(data.get("locale"), str):
+                return True
+    return False
+
+
+def start_desktop():
+    if mode == "login" and queued_target() != target:
+        return
+    if mode == "login" and target != "desktop":
+        deployments = json.loads(run("rpm-ostree", "status", "--json").stdout)["deployments"]
+        if not any(row.get("booted") and row.get("checksum") == target for row in deployments):
+            if any(row.get("staged") and row.get("checksum") == target for row in deployments):
+                print("The Polaris deployment is still waiting for a restart.")
+            else:
+                clear_login_job(target)
+                print("The selected Polaris deployment was replaced. Setup was cancelled.")
+            return
+    if run("rpm", "-q", "--quiet", "polaris", check=False).returncode:
+        if mode == "login":
+            clear_login_job(target)
+        raise RuntimeError("The selected Polaris package is unavailable on this boot.")
+    details = setup_input()
+    if log_path:
+        with open(log_path, "a") as stream:
+            stream.write(details)
+    for line in details.splitlines():
+        if line.startswith("Start Polaris directly with `polaris`"):
+            continue
+        if log_path and re.match(r"^\[\d{4}-\d\d-\d\d [\d:.]+\]: Info: ", line):
+            continue
+        print(line)
+    print("Host input setup complete.")
+    if os.geteuid() == 0:
+        print("System setup finished. Sign in as the desktop user to start Polaris.")
+        return
+    manager = run("systemctl", "--user", "daemon-reload", check=False)
+    if manager.returncode:
+        if mode == "now" and any(reason in manager.stdout.lower() for reason in
+                                 ("connect to", "no medium", "not been booted")):
+            queue_for_login("desktop")
+            return
+        raise RuntimeError(manager.stdout.strip() or "The desktop service manager is unavailable.")
+    port = console_port()
+    if console_ready(port):
+        # An instance launched by the player may already be streaming.
+        run("systemctl", "--user", "enable", UNIT)
+    else:
+        run("systemctl", "--user", "enable", "--now", UNIT)
+        limit = time.monotonic() + 25
+        while not console_ready(port):
+            if time.monotonic() >= limit:
+                raise RuntimeError(f"The Polaris console did not answer on local port {port}.")
+            time.sleep(0.5)
+    url = f"https://localhost:{port}/"
+    print(f"Polaris is ready at {url}", flush=True)
+    clear_login_job(target if mode == "login" else "desktop")
+    opener = shutil.which("xdg-open")
+    if interactive and opener and not os.environ.get("SSH_CONNECTION") and (
+            os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY")):
+        # A desktop terminal or the one-shot login job can close as soon as we finish.
+        # Give the browser its own lifetime in the signed-in user's service manager.
+        launch = run("systemd-run", "--user", "--quiet", "--collect", "--", opener, url, check=False)
+        if launch.returncode:
+            print(f"Open {url} in your desktop browser.")
+
+
+try:
+    if mode not in ("now", "after-reboot", "login") or (
+        mode != "now" and target != "desktop" and not re.fullmatch(r"[a-f0-9]{64}", target)
+    ):
+        raise ValueError("Unexpected host setup destination.")
+    if os.geteuid() == 0:
+        if mode == "after-reboot":
+            print("Host package staged. Run the installer as the desktop user to set up that account.")
+            sys.exit(0)
+        start_desktop()
+    else:
+        user_state.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with (user_state / "finish.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if mode == "after-reboot":
+                queue_for_login(target)
+            else:
+                start_desktop()
+except (OSError, ValueError, RuntimeError, KeyError) as error:
+    sys.exit(f"Polaris setup could not finish. {error}")
+POLARIS_FINISH
+  if [ "$1" = after-reboot ]; then installer_restart_pending=1; fi
+  if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
+    desktop_uid="$(id -u -- "$SUDO_USER")" || die 'Could not find the desktop user.'
+    # A user-owned copy can also become the next-login helper.
+    sudo -H -u "$SUDO_USER" env XDG_RUNTIME_DIR="/run/user/$desktop_uid" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$desktop_uid/bus" sh -c '
+      set -eu
+      umask 077
+      program="$(mktemp)"
+      trap '\''rm -f -- "$program"'\'' EXIT
+      cat > "$program"
+      python3 -I "$program" "$@"
+    ' sh "$1" "${2:-}" "$guided" < "$finish_program"
+  else
+    python3 -I "$finish_program" "$1" "${2:-}" "$guided" "$log_file"
+  fi
+}
+
 # A user unit and a Flatpak process are observations about different things.
 # Neither establishes an open window, a listening console or a working pair.
 host_service_state() {
@@ -1283,14 +1668,30 @@ nova_process_state() {
 run_selection() {
   if has_host; then
     phase=host
-    if [ "$ostree" -eq 1 ]; then
-      # A pending deployment can be somebody else's. Never attribute it to
-      # this run or remove a package based only on the booted RPM database.
-      deployment_status
-      [ "$pending" -eq 0 ] || die 'A deployment is already pending. Review rpm-ostree status and boot it before changing Polaris.'
-    fi
     if [ "$operation" = uninstall ]; then
+      if [ "$ostree" -eq 1 ]; then
+        deployment_status
+        [ "$pending" -eq 0 ] || die 'A deployment is already pending. Review rpm-ostree status and boot it before changing Polaris.'
+      fi
       remove_host
+    elif [ "$manager" = rpm-ostree ]; then
+      read_ostree_target
+      if [ -n "${reviewed_ostree_state:-}" ] && [ "$ostree_state" != "$reviewed_ostree_state" ]; then
+        die 'The deployment changed after review. Review the installer again.'
+      fi
+      if [ "$pending_checksum" = - ]; then
+        note "Booted deployment: $boot_checksum (Polaris: $boot_rpm)."
+      else
+        note "Keep the pending deployment: $pending_checksum (Polaris: $pending_rpm)."
+      fi
+      if [ "$pending_rpm" != - ]; then
+        if [ "$pending_rpm" = "$boot_rpm" ]; then complete_ostree_package now
+        else complete_ostree_package after-reboot "$pending_checksum"; fi
+      elif [ "$pending_checksum" = - ] && [ "$boot_rpm" != - ]; then
+        complete_ostree_package now
+      else
+        install_fedora
+      fi
     else
       installed_before="$(installed_version polaris)"
       [ "$review_only" -eq 0 ] || say "Polaris in the booted system: ${installed_before:-absent}."
@@ -1319,12 +1720,22 @@ plan_summary() {
       [ "$manager" != pacman ] || say 'The Arch package removal hook also removes its Spaces security setup when present.'
       [ "$ostree" -eq 0 ] || say 'A layered package removal takes effect after reboot.'
     else
-      say "System packages (administrator): polaris from $BASE_URL. Keep polaris-kms in sync if already installed."
-      if [ "$manager" = pacman ]; then say 'Arch requires a full system upgrade; other installed packages may also be updated.'; fi
-      if [ "$ostree" -eq 1 ]; then say 'Layer Polaris for the next deployment; check for a required reboot.'
-      elif [ "$run_setup" -eq 1 ]; then say "Host setup: apply packaged input rules / load input modules with $setup_command when the booted kernel is usable."
-      else say "Host setup: leave $setup_command for later."; fi
-      say 'Manage this host - start Polaris, then open https://localhost:47990/'
+      if [ "$manager" = rpm-ostree ]; then
+        say "System packages (administrator): layer Polaris from $BASE_URL if needed."
+        say 'A fresh install applies additions live. Existing pending changes and replacements wait for a restart.'
+        if [ "$run_setup" -eq 1 ]; then
+          say 'Set up host input, start the Polaris desktop service and check https://localhost:47990/.'
+          say 'When a restart is required, finish setup at the next desktop login.'
+        else
+          say 'Package only. Host setup and desktop startup are skipped.'
+        fi
+      else
+        say "System packages (administrator): polaris from $BASE_URL. Keep polaris-kms in sync if already installed."
+        if [ "$manager" = pacman ]; then say 'Arch requires a full system upgrade; other installed packages may also be updated.'; fi
+        if [ "$run_setup" -eq 1 ]; then say "Host setup: apply packaged input rules / load input modules with $setup_command when the booted kernel is usable."
+        else say "Host setup: leave $setup_command for later."; fi
+        say 'Manage this host - start Polaris, then open https://localhost:47990/'
+      fi
     fi
   fi
   if has_client; then
@@ -1405,9 +1816,11 @@ choose_role() {
   done
 }
 
+reviewed_ostree_state=''
 interactive_review() {
   if [ "$selected_role" -eq 0 ]; then choose_role; fi
   while :; do
+    reviewed_ostree_state=''
     why="$(role_reason)"
     if [ -n "$why" ]; then say "$why"; choose_role; continue; fi
     valid=1
@@ -1415,7 +1828,7 @@ interactive_review() {
     printf '%s\n' "$plan"
     plan_summary
     options='b = back to roles, q = quit'
-    if [ "$operation" = install ] && has_host && [ "$ostree" -eq 0 ]; then options="h = edit host setup, $options"; fi
+    if [ "$operation" = install ] && has_host; then options="h = edit host setup, $options"; fi
     if has_client; then options="c = edit Nova channel, $options"; fi
     [ "$valid" -eq 1 ] || say 'Resolve the issue above or choose another role.'
     if [ "$valid" -eq 1 ]; then options="a = Apply, $options"; fi
@@ -1425,10 +1838,13 @@ interactive_review() {
         [ "$valid" -eq 1 ] || continue
         # An edit, or an independent install while the review was open, can
         # change the package list. Only apply a plan the player actually saw.
+        if [ "$operation" = install ] && has_host && [ "$manager" = rpm-ostree ]; then
+          reviewed_ostree_state="$(read_ostree_target && printf '%s\n' "$ostree_state")" || continue
+        fi
         current="$(review_commands)" && [ "$current" = "$plan" ] && return 0
         say 'The plan changed. Review it again before applying.' ;;
       b|B|back) choose_role ;;
-      h|H) if [ "$operation" = install ] && has_host && [ "$ostree" -eq 0 ]; then run_setup=$((1 - run_setup)); fi ;;
+      h|H) if [ "$operation" = install ] && has_host; then run_setup=$((1 - run_setup)); fi ;;
       c|C) if has_client; then
           if [ "$channel" = stable ]; then channel=beta; else channel=stable; fi
         fi ;;
@@ -1466,3 +1882,9 @@ else
 fi
 run_selection </dev/null
 show_log_path
+if [ "$installer_restart_pending" -eq 1 ] && [ "$guided" -eq 1 ]; then
+  printf 'Restart this PC now to finish Polaris setup? [y/N] '
+  if IFS= read -r restart_choice </dev/tty; then
+    case "$restart_choice" in y|Y|yes|Yes) systemctl reboot ;; esac
+  fi
+fi
