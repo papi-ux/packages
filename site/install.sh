@@ -615,6 +615,7 @@ except (ValueError, TypeError, KeyError) as exc:
 complete_ostree_package() {
   if [ "$1" = now ]; then
     host_result="$boot_rpm installed on this boot"
+    set -- now "$boot_checksum"
   else
     host_result="$pending_rpm staged for the next boot"
   fi
@@ -1506,17 +1507,37 @@ def console_port():
     return 47990
 
 
+def kms_service_socket():
+    unit = run("systemctl", "--user", "show", UNIT,
+               "--property=ActiveState,MainPID,ExecStart,ControlGroup", check=False)
+    properties = dict(line.split("=", 1) for line in unit.stdout.splitlines() if "=" in line)
+    group = properties.get("ControlGroup", "")
+    pid = properties.get("MainPID", "")
+    if (unit.returncode == 0 and properties.get("ActiveState") == "active"
+            and properties.get("ExecStart", "").startswith("{ path=/usr/libexec/polaris/polaris-kms ;")
+            and group.startswith("/") and group != "/" and pid.isdecimal() and int(pid) > 0):
+        return f"cgroup:{group}", pid
+    return None
+
+
 def console_ready(port):
     # Polaris generates its own host certificate. This unauthenticated
     # readiness request stays on loopback and never follows redirects.
-    listeners = run("ss", "-H", "-ltnp", f"sport = :{port}", check=False)
+    listeners = run("ss", "-H", "-ltnpe", f"sport = :{port}", check=False)
     packaged = (Path(POLARIS), Path("/usr/libexec/polaris/polaris-kms"))
+    kms = kms_service_socket() if "cgroup:" in listeners.stdout else None
     polaris_listeners = []
     for line in listeners.stdout.splitlines():
         fields = line.split()
         if len(fields) < 5:
             continue
-        for pid in re.findall(r"\bpid=(\d+)", line):
+        pids = re.findall(r"\bpid=(\d+)", line)
+        # File capabilities can hide the KMS socket's owning PID from its desktop user.
+        # The kernel's socket cgroup still identifies the active packaged service.
+        if kms and kms[0] in fields[5:] and (not pids or pids == [kms[1]]):
+            polaris_listeners.append(fields[3].rsplit(":", 1)[0])
+            continue
+        for pid in pids:
             try:
                 exe = Path(f"/proc/{pid}/exe").resolve(strict=True)
                 if any(binary.is_file() and binary.resolve() == exe for binary in packaged):
@@ -1590,7 +1611,10 @@ def start_desktop():
             time.sleep(0.5)
     url = f"https://localhost:{port}/"
     print(f"Polaris is ready at {url}", flush=True)
-    clear_login_job(target if mode == "login" else "desktop")
+    completed = target or "desktop"
+    if mode == "now" and queued_target() == "desktop":
+        completed = "desktop"
+    clear_login_job(completed)
     opener = shutil.which("xdg-open")
     if interactive and opener and not os.environ.get("SSH_CONNECTION") and (
             os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY")):

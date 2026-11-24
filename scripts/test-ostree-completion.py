@@ -30,6 +30,9 @@ class DesktopSetup(unittest.TestCase):
         self.serving = False
         self.available = True
         self.wrong_reply = False
+        self.hidden_listener_group = None
+        self.unit_group = "/user.slice/user-1000.slice/user@1000.service/app.slice/polaris.service"
+        self.unit_executable = "/usr/libexec/polaris/polaris-kms"
         self.admin_needed = False
         self.denied = False
         self.manager = True
@@ -58,11 +61,17 @@ class DesktopSetup(unittest.TestCase):
         elif args[:2] == ["systemctl", "--user"]:
             if args[2] == "daemon-reload" and not self.manager:
                 result, output = 1, "Failed to connect to bus: No medium found"
+            elif args[2] == "show":
+                output = (f"ActiveState=active\nMainPID=2889\nControlGroup={self.unit_group}\n"
+                          f"ExecStart={{ path={self.unit_executable} ; argv[]={self.unit_executable} ; }}\n")
             elif args[2:4] == ["enable", "--now"]:
                 self.serving = True
         elif args[0] == "ss":
             if self.serving:
-                output = f'LISTEN 0 128 *:47990 *:* users:(("polaris",pid={os.getpid()},fd=11))\n'
+                if self.hidden_listener_group is None:
+                    output = f'LISTEN 0 128 *:47990 *:* users:(("polaris",pid={os.getpid()},fd=11))\n'
+                else:
+                    output = f"LISTEN 0 128 *:47990 *:* uid:1000 cgroup:{self.hidden_listener_group}\n"
         elif args[0] == "curl":
             output = "<html>other service</html>" if self.wrong_reply else '{"status":true,"locale":"en"}'
         elif args[:5] == ["systemd-run", "--user", "--quiet", "--collect", "--"]:
@@ -118,6 +127,33 @@ class DesktopSetup(unittest.TestCase):
         self.admin_needed = self.denied = True
         with self.assertRaisesRegex(SystemExit, "local authentication required"):
             self.invoke("now")
+
+    def test_kms_socket_without_visible_pid_completes_login(self):
+        self.serving = True
+        self.hidden_listener_group = self.unit_group
+        self.invoke("after-reboot", A)
+        self.assertIn("Polaris is ready", self.invoke("login", A, program=self.helper))
+        self.assertFalse(self.job.exists())
+        self.assertFalse(any("--now" in call for call in self.calls))
+
+    def test_another_socket_cannot_complete_a_kms_login(self):
+        self.serving = True
+        for group, executable in ((self.unit_group + ".backup", self.unit_executable),
+                                  (self.unit_group, "/usr/bin/true")):
+            with self.subTest(group=group, executable=executable):
+                self.hidden_listener_group = group
+                self.unit_executable = executable
+                with self.assertRaisesRegex(SystemExit, "did not answer"):
+                    self.invoke("now")
+        self.assertFalse(self.opened)
+
+    def test_successful_rerun_retires_only_the_current_deployment_job(self):
+        self.invoke("after-reboot", A)
+        self.invoke("now", A)
+        self.assertFalse(self.job.exists())
+        self.invoke("after-reboot", B)
+        self.invoke("now", A)
+        self.assertIn(B, self.job.read_text())
 
     def test_deferred_first_login_only_finishes_the_selected_deployment(self):
         self.booted, self.staged = B, A
