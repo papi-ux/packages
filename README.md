@@ -128,6 +128,7 @@ can switch back to Stable before choosing **Apply**.
 Polaris installs the signed packages for the selected release. Nova installs
 the signed Beta Flatpak for your account and follows that branch for updates.
 A Beta branch currently serving a stable version does not create a beta offer.
+The installer uses Python 3 and the public release services for this lookup.
 For scripted installs, `--host-channel beta` requests the published host beta
 for this PC. The existing `--channel beta` selects Nova's Beta branch directly.
 

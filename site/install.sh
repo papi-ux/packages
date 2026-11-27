@@ -4020,7 +4020,11 @@ interactive_review() {
           system_details
           plan_summary
           if [ "$operation" = install ]; then
-            say 'Beta choices appear in the review when a public prerelease is available for this PC.'
+            if command -v python3 >/dev/null 2>&1; then
+              say 'Beta choices appear in the review when a public prerelease is available for this PC.'
+            else
+              say 'Install Python 3 to check for public betas on this PC.'
+            fi
           fi
           printf '%s\n' "$plan"
           if [ "$operation" = install ] && has_host; then
