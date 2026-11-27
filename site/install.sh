@@ -1133,6 +1133,7 @@ install_host() {
     fi
     labelled '' 15 'sudo -H polaris --setup-host --enable-kms'
     labelled '' 15 'Run it again after you next log in, and do what it prints.' "$c_dim"
+    log_line 'Log out and back in, or reboot where lingering keeps the user manager running, to pick up the new group.'
   fi
   if [ "$guided" -eq 0 ] && [ "$enable_headless" -eq 0 ] && [ "$headless_hint" -eq 1 ]; then
     labelled 'Headless boot' 15 'sudo -H polaris --setup-host --enable-headless-boot'
@@ -1272,7 +1273,9 @@ has_client() { [ "$role" = client ] || [ "$role" = both ]; }
 
 host_options_reason=''
 if [ -z "$SUDO" ]; then
-  case "${SUDO_USER:-}" in ''|root) host_options_reason='Run as the desktop user to choose options for that account.' ;; esac
+  if [ -z "${SUDO_USER:-}" ] || ! desktop_uid="$(id -u -- "$SUDO_USER" 2>/dev/null)" || [ "$desktop_uid" -eq 0 ]; then
+    host_options_reason='Run as the desktop user to choose options for that account.'
+  fi
 fi
 if [ -z "$host_options_reason" ] && ! command -v python3 >/dev/null 2>&1; then
   host_options_reason='Python 3 is needed to finish these options at sign-in.'
