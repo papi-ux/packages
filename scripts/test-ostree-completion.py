@@ -1,14 +1,20 @@
 """Exercise the same completion program used by curl and by the next desktop login."""
-import contextlib
 import builtins
+import contextlib
+import errno
 import io
 import json
 import os
 from pathlib import Path
+import pty
 import runpy
+import select
+import signal
 import subprocess
 import sys
 import tempfile
+import termios
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -66,8 +72,11 @@ class DesktopSetup(unittest.TestCase):
         self.unit_command = sys.executable
         self.running = None
         self.invocation = "1" * 32
-        self.prompt = ""
+        self.service_generation = 1
         self.service_start_error = None
+        self.restart_noop = False
+        self.versions = {"polaris": "1.5.0-1", "polaris-kms": "1.5.0-1"}
+        self.nvidia_library = None
 
     def command(self, args, **_):
         args = list(args)
@@ -80,6 +89,14 @@ class DesktopSetup(unittest.TestCase):
             output = json.dumps({"deployments": rows})
         elif args[0] in ("rpm", "pacman"):
             result = int(not self.available)
+            if args[-1] == "nvidia-utils":
+                result, output = (0, self.nvidia_library) if self.nvidia_library else (1, "absent")
+            elif args[:2] == ["pacman", "-Q"] or "--qf" in args:
+                names = args[2:] if args[0] == "pacman" else args[4:]
+                if not self.available or any(n not in self.versions for n in names):
+                    result, output = 1, "package not installed"
+                else:
+                    output = "".join(f"{n} {self.versions[n]}\n" for n in names)
         elif args == [sys.executable, "--setup-host", "--help"]:
             output = ("--enable-kms (on rpm-ostree hosts through systemd's userdb, never\n /etc/group)."
                       if self.fixed_userdb else "--enable-kms Add this account to the polaris-kms group.")
@@ -114,10 +131,13 @@ class DesktopSetup(unittest.TestCase):
                 result, output = 1, "Failed to connect to bus: No medium found"
             elif args[2] == "daemon-reload":
                 self.unit_command = KMS if self.drop.exists() else sys.executable
+            elif args[2:4] == ["show", "default.target"]:
+                output = "polaris.service other.service" if self.want.exists() else "other.service"
             elif args[2] == "show" and "LoadState" in args[-1]:
                 state = "active" if self.running else "inactive"
-                pid = 2889 if self.running else 0
+                pid = 200_000 + self.service_generation if self.running else 0
                 output = (f"LoadState=loaded\nActiveState={state}\nMainPID={pid}\n"
+                          f"InvocationID={self.service_generation:032x}\n"
                           f"ExecStart={{ path={self.unit_command} ; argv[]={self.unit_command} ; }}\n")
             elif args[2] == "show":
                 output = (f"ActiveState=active\nMainPID=2889\nControlGroup={self.unit_group}\n"
@@ -127,8 +147,9 @@ class DesktopSetup(unittest.TestCase):
             elif args[2] in ("start", "restart"):
                 if self.service_start_error:
                     result, output = 1, self.service_start_error
-                else:
+                elif not self.restart_noop:
                     self.running = self.unit_command
+                    self.service_generation += 1
                     self.serving = True
         elif args[0] == "ss":
             if self.serving:
@@ -145,7 +166,7 @@ class DesktopSetup(unittest.TestCase):
         return subprocess.CompletedProcess(args, result, output)
 
     def invoke(self, mode, target="", guided="1", log="", program=None, frames=(), tty=False,
-               options=None, manager="dnf", next_deployment="-", uid=1000, restart=""):
+               options=None, manager="dnf", next_deployment="-", uid=1000, real_tty=False):
         output = io.StringIO()
         output.isatty = lambda: tty
         self.output = output
@@ -153,15 +174,19 @@ class DesktopSetup(unittest.TestCase):
         if options is not None:
             frames = [*(frames or ("", "[ok] ")), *options, manager, next_deployment]
         real_open = builtins.open
+        readlink = os.readlink
 
         def terminal(path, mode="r", *args, **kwargs):
-            if path == "/dev/tty":
-                if mode == "r":
-                    return io.StringIO(restart + "\n")
-                prompt = io.StringIO()
-                prompt.close = lambda: setattr(self, "prompt", prompt.getvalue())
-                return prompt
+            if path == "/dev/tty" and not real_tty:
+                raise OSError("No controlling terminal in this case.")
             return real_open(path, mode, *args, **kwargs)
+
+        def executable(path, *args, **kwargs):
+            if path == f"/proc/{200_000 + self.service_generation}/exe":
+                if self.running == KMS:
+                    raise PermissionError("capability-bearing helper")
+                return self.running
+            return readlink(path, *args, **kwargs)
 
         with contextlib.ExitStack() as ctx:
             ctx.enter_context(patch.dict(os.environ, self.env, clear=True))
@@ -169,6 +194,7 @@ class DesktopSetup(unittest.TestCase):
             ctx.enter_context(patch("os.geteuid", return_value=uid))
             ctx.enter_context(patch("pwd.getpwuid", return_value=SimpleNamespace(pw_dir=str(self.home), pw_name="player")))
             ctx.enter_context(patch("builtins.open", side_effect=terminal))
+            ctx.enter_context(patch("os.readlink", side_effect=executable))
             ctx.enter_context(patch("subprocess.run", side_effect=self.command))
             ctx.enter_context(patch("time.monotonic", side_effect=lambda: next(tick)))
             ctx.enter_context(patch("time.sleep"))
@@ -225,6 +251,216 @@ class DesktopSetup(unittest.TestCase):
                 self.invoke("options-now", options=options)
             self.assertNotIn("running with", self.output.getvalue())
             self.assertTrue(self.job.exists())
+
+    def test_queued_group_survives_headless_only_and_plain_reruns(self):
+        self.group_live = False
+        self.invoke("options-now", options=("1", "0"))
+        self.calls.clear()
+        self.invoke("options-now", options=("0", "1"))
+        self.assertNotIn("--enable-kms", next(c for c in self.calls if c[0] == "sudo"))
+        self.assertTrue(self.park.exists())
+        self.assertTrue(self.job.exists())
+        self.running, self.serving = None, False
+        self.group_live = True
+        self.invocation = "2" * 32
+        self.invoke("login", "dnf", program=self.helper)
+        self.assertTrue(self.want.exists())
+        self.assertEqual(self.running, KMS)
+        self.assertFalse(self.job.exists())
+        self.invoke("after-reboot", A, options=("1", "0"))
+        self.invoke("after-reboot", A)
+        self.invoke("now", A)
+        self.assertIn('"kms":true', self.job.read_text())
+
+    def test_selected_and_unrelated_deployments_keep_separate_login_jobs(self):
+        self.invoke("after-reboot", A, options=("1", "1"))
+        self.invoke("after-reboot", B)
+        second = self.helper.with_name(f"finish-host-{B}.py")
+        self.assertTrue(second.is_file())
+        self.booted, self.staged = B, None
+        self.calls.clear()
+        self.assertIn("replaced", self.invoke("login", A, program=self.helper))
+        self.assertFalse(any(c[0] == "sudo" for c in self.calls))
+        self.assertIn("console ready", self.invoke("login", B, program=second))
+        self.assertFalse(second.exists())
+        self.assertFalse(self.want.exists())
+
+    def test_live_applied_job_continues_on_its_verified_next_deployment(self):
+        self.group_live = False
+        self.booted, self.staged = A, B
+        self.invoke("now", A, options=("1", "0"), next_deployment=B)
+        self.assertTrue(self.park.exists())
+        self.group_live = True
+        self.invocation = "2" * 32
+        self.booted, self.staged = B, None
+        self.running, self.serving = None, False
+        self.assertIn("running with the DRM/KMS helper", self.invoke("login", A, program=self.helper))
+        self.assertFalse(self.job.exists())
+
+    def test_root_and_another_account_cannot_enroll_or_consume_the_job(self):
+        for mode in ("options-now", "options-after-reboot"):
+            with self.subTest(mode=mode), self.assertRaisesRegex(SystemExit, "desktop account"):
+                self.invoke(mode, uid=0, options=("1", "1"))
+        self.assertFalse(self.job.exists())
+        self.invoke("after-reboot", A, options=("1", "1"))
+        first = self.job.read_bytes()
+        with self.assertRaisesRegex(SystemExit, "different account"):
+            self.invoke("login", A, program=self.helper, uid=1001)
+        with self.assertRaisesRegex(SystemExit, "desktop account"):
+            self.invoke("login", A, program=self.helper, uid=0)
+        self.assertFalse(self.calls)
+        self.assertEqual(self.job.read_bytes(), first)
+
+    def test_preserve_foreign_autostart_helper_and_native_entries(self):
+        self.helper.parent.mkdir(parents=True)
+        self.helper.write_text("owned by another tool\n")
+        with self.assertRaisesRegex(SystemExit, "different file"):
+            self.invoke("options-now", options=("1", "0"))
+        self.assertEqual(self.helper.read_text(), "owned by another tool\n")
+        self.helper.unlink()
+        self.job.parent.mkdir(parents=True)
+        self.job.write_text("[Desktop Entry]\nExec=/usr/bin/other\nX-Polaris-Installer=true\n"
+                            "X-Polaris-Deployment=dnf\n")
+        with self.assertRaisesRegex(SystemExit, "different desktop entry"):
+            self.invoke("options-now", options=("1", "0"))
+        self.job.unlink()
+        self.want.parent.mkdir(parents=True)
+        self.want.symlink_to(self.program)
+        with self.assertRaisesRegex(SystemExit, "different boot-start entry"):
+            self.invoke("options-now", options=("0", "1"))
+        self.drop.parent.mkdir(parents=True)
+        self.drop.write_text("[Service]\nExecStart=/usr/bin/other\n")
+        with self.assertRaisesRegex(SystemExit, "different service override"):
+            self.invoke("options-now", options=("1", "0"))
+        self.assertFalse(any(c[0] == "sudo" for c in self.calls))
+        self.assertTrue(self.want.samefile(self.program))
+        self.assertIn("/usr/bin/other", self.drop.read_text())
+
+    def test_legacy_desktop_entry_can_still_finish_without_options(self):
+        self.invoke("after-reboot", A)
+        self.job.write_text("".join(line for line in self.job.read_text().splitlines(True)
+                                    if not line.startswith("X-Polaris-Setup=")))
+        self.assertIn("console ready", self.invoke("login", A, program=self.helper))
+        self.assertFalse(self.job.exists())
+        self.assertFalse(any("--enable-kms" in c or "--enable-headless-boot" in c for c in self.calls))
+
+    def test_reboot_gate_and_updated_package_pair_are_checked_before_sudo(self):
+        self.invoke("options-after-reboot", options=("1", "0"), manager="pacman")
+        self.program.unlink()
+        self.assertIn("waiting for a restart", self.invoke("login", "pacman", program=self.helper))
+        self.boot_id.write_text("boot-2")
+        self.modules.rmdir()
+        with self.assertRaisesRegex(SystemExit, "still has no installed modules"):
+            self.invoke("login", "pacman", program=self.helper)
+        self.modules.mkdir()
+        self.nvidia.write_text("580.4")
+        self.nvidia_library = "nvidia-utils 2:590.1-2"
+        with self.assertRaisesRegex(SystemExit, "libraries still differ"):
+            self.invoke("login", "pacman", program=self.helper)
+        self.nvidia.write_text("590.1")
+        self.versions["polaris"] = "1.5.1-2"
+        with self.assertRaisesRegex(SystemExit, "matching installed versions"):
+            self.invoke("login", "pacman", program=self.helper)
+        self.assertFalse(any(c[0] == "sudo" for c in self.calls))
+        self.assertTrue(self.job.exists())
+        self.versions["polaris-kms"] = "1.5.1-2"
+        self.assertIn("running with the DRM/KMS helper", self.invoke("login", "pacman", program=self.helper))
+        self.assertFalse(self.job.exists())
+
+    def test_lingering_parked_group_signals_reboot_only_to_the_installer(self):
+        self.group_live = False
+        with self.assertRaises(SystemExit) as stop:
+            self.invoke("options-now", options=("1", "1"))
+        self.assertEqual(stop.exception.code, 75)
+        self.assertIn("Restart when ready", self.output.getvalue())
+        self.assertNotIn("running with the DRM/KMS", self.output.getvalue())
+        self.assertTrue(self.want.samefile(self.unit))
+        self.assertTrue(self.park.exists())
+        self.calls.clear()
+        self.invoke("login", "dnf", program=self.helper)
+        self.assertFalse(any(c[0] == "sudo" for c in self.calls))
+
+    def test_denied_admin_and_failed_unit_keep_automatic_recovery(self):
+        self.denied = True
+        with self.assertRaisesRegex(SystemExit, "local authentication required"):
+            self.invoke("options-now", options=("1", "1"), guided="0")
+        self.assertIn(["sudo", "-n", "-H", sys.executable, "--setup-host", "--enable-kms",
+                       "--enable-headless-boot"], self.calls)
+        self.denied = False
+        self.service_start_error = "unable to start polaris.service"
+        with self.assertRaisesRegex(SystemExit, "unable to start polaris.service"):
+            self.invoke("login", "dnf", program=self.helper)
+        self.assertTrue(self.job.exists())
+        self.assertIn("unable to start polaris.service", (self.helper.parent / "finish.log").read_text())
+        self.service_start_error = None
+        self.invoke("login", "dnf", program=self.helper)
+        self.assertFalse(self.job.exists())
+
+    def test_unmanaged_listener_keeps_the_current_host_and_retries(self):
+        self.serving = True
+        self.assertIn("console port is already in use", self.invoke("options-now", options=("1", "0")))
+        self.assertTrue(self.job.exists())
+        self.assertFalse(any(set(c) & {"start", "enable", "restart"} for c in self.calls))
+        self.serving = False
+        self.invoke("login", "dnf", program=self.helper)
+        self.assertFalse(self.job.exists())
+
+    def test_restart_choices_on_a_real_controlling_terminal(self):
+        self.running = sys.executable
+        for keys, expected in ((b"\n", False), (b"\x1b[B\n", True), (b"yes\n", True), (b"n\n", False)):
+            with self.subTest(keys=keys):
+                view = self.restart_terminal(keys)
+                self.assertIn("disconnects any active stream", view)
+                self.assertIn(f"restart={expected} restored=True", view)
+                self.assertEqual(self.job.exists(), not expected)
+        self.restart_noop = True
+        view = self.restart_terminal(b"\x1b[B\n")
+        self.assertIn("Could not verify that the running service switched", view)
+        self.assertTrue(self.job.exists())
+
+    def restart_terminal(self, keys):
+        pid, fd = pty.fork()
+        if pid == 0:
+            try:
+                saved = termios.tcgetattr(0)
+                try:
+                    self.invoke("options-now", options=("1", "0"), real_tty=True)
+                except SystemExit as exc:
+                    os.write(1, str(exc).encode())
+                restart = ["systemctl", "--user", "restart", "polaris.service"] in self.calls
+                os.write(1, f"\nrestart={restart} restored={termios.tcgetattr(0) == saved}\n".encode())
+                os._exit(0)
+            except BaseException as exc:
+                os.write(1, repr(exc).encode())
+                os._exit(1)
+        result = bytearray()
+        sent = False
+        try:
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                if not select.select([fd], [], [], 0.1)[0]:
+                    continue
+                try:
+                    chunk = os.read(fd, 4096)
+                except OSError as exc:
+                    if exc.errno != errno.EIO:
+                        raise
+                    break
+                if not chunk:
+                    break
+                result.extend(chunk)
+                if not sent and b"> Keep streaming" in result:
+                    os.write(fd, keys)
+                    sent = True
+            else:
+                os.kill(pid, signal.SIGKILL)
+                self.fail(f"restart terminal timed out: {result!r}")
+        finally:
+            os.close(fd)
+            _, status = os.waitpid(pid, 0)
+        self.assertTrue(sent, result)
+        self.assertEqual(os.waitstatus_to_exitcode(status), 0, result)
+        return result.decode()
 
     def test_install_and_rerun_preserve_a_running_service(self):
         log = self.home / "install.log"
