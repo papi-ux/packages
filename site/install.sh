@@ -1697,9 +1697,13 @@ def queue_for_login(deployment, plan):
         raise RuntimeError(f"A different desktop entry already exists at {desktop}.")
     if os.path.lexists(helper) and not our_helper():
         raise RuntimeError(f"A different file already exists at {helper}.")
+    if saved and not plan:
+        # Plain desktop setup is already part of the pinned image job. Even if
+        # today's shell has no user bus, keep its deployment and option bits.
+        return
     # A narrower rerun applies only its own selection now. The existing approval
     # lives on in the login entry until that remaining option also completes.
-    if saved and (not plan or any(saved[key] and not plan[key] for key in ("kms", "headless"))):
+    if saved and any(saved[key] and not plan[key] for key in ("kms", "headless")):
         plan = {**saved, **plan,
                 "kms": saved["kms"] or plan.get("kms", False),
                 "headless": saved["headless"] or plan.get("headless", False)}
@@ -2004,10 +2008,17 @@ def activate_options(deployment, plan, mutable, details):
             print("DRM/KMS is waiting for a new login group. Restart when ready, then sign in.")
         else:
             print("DRM/KMS is waiting for a new login group. Sign out of all sessions, then sign back in.")
+            print("If another session stays open, restart when ready and sign in.")
         print("Polaris will finish the change automatically.")
         if mutable and not plan["headless"]:
             return
     props = service_state()
+    # Desktop autostart or the boot want can already be bringing up Polaris
+    # (its packaged ExecStartPre sleeps five seconds). Let that job settle.
+    limit = time.monotonic() + 25
+    while props["ActiveState"] in ("activating", "deactivating", "reloading") and time.monotonic() < limit:
+        time.sleep(0.5)
+        props = service_state()
     state = props["ActiveState"]
     use_helper = plan["kms"] and not pending
     if use_helper and not props.get("ExecStart", "").startswith(f"{{ path={KMS} ;"):
@@ -2120,7 +2131,8 @@ def finish(deployment, plan):
     reload = run("systemctl", "--user", "daemon-reload", check=False)
     if reload.returncode:
         if any(reason in reload.stdout.lower() for reason in ("connect to", "no medium", "not been booted")):
-            queue_for_login("desktop" if not plan and mode == "now" else deployment, plan)
+            legacy_desktop = not plan and mode == "now" and helper.name == "finish-host.py"
+            queue_for_login("desktop" if legacy_desktop else deployment, plan)
             print("Polaris will finish setup at your next desktop login.")
             return
         raise RuntimeError(reload.stdout.strip() or "The desktop service manager is unavailable.")
@@ -2141,6 +2153,8 @@ def main():
         raise ValueError("Unexpected host setup destination.")
     if kms not in ("0", "1") or headless not in ("0", "1"):
         raise ValueError("Invalid host options.")
+    if mode == "now" and (kms, headless) != ("0", "0") and not re.fullmatch(r"[0-9a-f]{64}", target):
+        raise ValueError("Host options on this image require the reviewed deployment checksum.")
     if uid == 0:
         if mode == "login" or (kms, headless) != ("0", "0"):
             raise RuntimeError("Run host options as the desktop account that will stream.")

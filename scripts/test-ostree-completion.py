@@ -73,6 +73,7 @@ class DesktopSetup(unittest.TestCase):
         self.running = None
         self.invocation = "1" * 32
         self.service_generation = 1
+        self.service_states = []
         self.service_start_error = None
         self.restart_noop = False
         self.versions = {"polaris": "1.5.0-1", "polaris-kms": "1.5.0-1"}
@@ -134,7 +135,7 @@ class DesktopSetup(unittest.TestCase):
             elif args[2:4] == ["show", "default.target"]:
                 output = "polaris.service other.service" if self.want.exists() else "other.service"
             elif args[2] == "show" and "LoadState" in args[-1]:
-                state = "active" if self.running else "inactive"
+                state = self.service_states.pop(0) if self.service_states else ("active" if self.running else "inactive")
                 pid = 200_000 + self.service_generation if self.running else 0
                 output = (f"LoadState=loaded\nActiveState={state}\nMainPID={pid}\n"
                           f"InvocationID={self.service_generation:032x}\n"
@@ -219,6 +220,7 @@ class DesktopSetup(unittest.TestCase):
         self.group_live = False
         result = self.invoke("options-now", options=("1", "0"), manager="pacman")
         self.assertIn("Sign out of all sessions", result)
+        self.assertIn("If another session stays open, restart when ready", result)
         self.assertTrue(self.park.is_file())
         self.assertIn(["pacman", "-Q", "polaris", "polaris-kms"], self.calls)
         self.assertFalse(any("enable" in c or "start" in c or "restart" in c for c in self.calls))
@@ -284,6 +286,25 @@ class DesktopSetup(unittest.TestCase):
         self.assertIn("console ready", self.invoke("login", B, program=second))
         self.assertFalse(second.exists())
         self.assertFalse(self.want.exists())
+
+    def test_offline_plain_rerun_preserves_the_bound_deployment(self):
+        self.invoke("after-reboot", A, options=("1", "0"))
+        original = self.job.read_bytes()
+        self.manager = False
+        self.invoke("now", A)
+        self.assertEqual(self.job.read_bytes(), original)
+        self.manager = True
+        self.booted, self.staged = B, None
+        self.assertIn("replaced", self.invoke("login", A, program=self.helper))
+        self.assertFalse(any(c[0] == "sudo" for c in self.calls))
+
+    def test_login_waits_for_an_existing_service_start_without_restarting_it(self):
+        self.invoke("after-reboot", A, options=("1", "0"))
+        self.running, self.serving = KMS, True
+        self.service_states = ["activating", "activating", "active"]
+        self.assertIn("running with the DRM/KMS helper", self.invoke("login", A, program=self.helper))
+        self.assertFalse(any(set(c) & {"start", "restart"} for c in self.calls))
+        self.assertFalse(self.job.exists())
 
     def test_live_applied_job_continues_on_its_verified_next_deployment(self):
         self.group_live = False
@@ -379,6 +400,31 @@ class DesktopSetup(unittest.TestCase):
         self.calls.clear()
         self.invoke("login", "dnf", program=self.helper)
         self.assertFalse(any(c[0] == "sudo" for c in self.calls))
+
+    def test_shell_shows_the_admin_command_and_translates_only_the_reboot_signal(self):
+        source = INSTALLER.read_text()
+        function = source[source.index("finish_ostree_host() {"):source.index("\n}\n", source.index("POLARIS_FINISH\n  ")) + 3]
+        script = function + """
+key_dir=$1 dry_run=$2 guided=$3 status=$4
+enable_kms=1 enable_headless=1 manager=dnf log_file= ready_star= ready_check='[ok] '
+installer_restart_pending=0
+note() { :; }
+command_words() { printf '%s' "$*"; }
+show_command() { printf '%s\\n' "$*"; }
+has_client() { return 1; }
+id() { echo 1000; }
+python3() { return "$status"; }
+finish_ostree_host options-now
+printf '%d %d\\n' "$?" "$installer_restart_pending"
+"""
+        def shell(dry_run, guided, status=0):
+            return subprocess.check_output(["sh", "-c", script, "sh", str(self.home),
+                                            str(dry_run), str(guided), str(status)], text=True)
+        flags = "-H /usr/bin/polaris --setup-host --enable-kms --enable-headless-boot"
+        self.assertIn(f"sudo -n {flags}", shell(1, 0))
+        self.assertIn(f"sudo {flags}", shell(1, 1))
+        self.assertEqual(shell(0, 1, 75), "0 1\n")
+        self.assertEqual(shell(0, 1, 1), "1 0\n")
 
     def test_denied_admin_and_failed_unit_keep_automatic_recovery(self):
         self.denied = True
