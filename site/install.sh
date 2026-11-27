@@ -1138,7 +1138,8 @@ install_host() {
   # cached on its own clock, so the tag can name a release that the index the
   # package manager just read does not carry yet.
   if [ "$dry_run" -eq 1 ]; then
-    say 'Nothing was changed. After a real run, start Polaris and open the console:'
+    if host_options_selected; then say 'Nothing was changed. Open the console once host setup finishes.'
+    else say 'Nothing was changed. After a real run, start Polaris and open the console:'; fi
   else
     [ -n "$installed_after" ] ||
       die "the package manager finished, but Polaris is not installed. Its output${log_file:+, in the log,} says why."
@@ -1190,7 +1191,7 @@ install_host() {
       labelled 'Set up' 8 "$setup_command"
     fi
   fi
-  labelled 'Start Polaris' 13 'polaris (in your desktop session)'
+  if ! host_options_selected; then labelled 'Start Polaris' 13 'polaris (in your desktop session)'; fi
   if [ -z "$installed_before" ]; then console_route=welcome; else console_route=login; fi
   say "Manage this host - open Polaris: https://localhost:47990/#/$console_route"
   say 'Open Nova on the playing device. Request pairing there, then approve it in Polaris.'
@@ -1198,9 +1199,9 @@ install_host() {
   say 'Browser window and pairing readiness were not checked.'
   say ''
   say 'Upgrades now come with the rest of the system.'
-  say 'Optional:'
+  if [ "$enable_headless" -eq 0 ] || [ -n "$seat_command" ]; then say 'Optional:'; fi
   [ "$enable_headless" -eq 1 ] || labelled 'Background host' 15 'systemctl --user enable --now polaris'
-  if [ "$guided" -eq 0 ] && [ "$enable_kms" -eq 0 ]; then
+  if [ "$guided" -eq 0 ] && ! host_options_selected; then
     if matches fedora; then
       labelled 'DRM/KMS capture' 15 'sudo dnf install polaris-kms'
     else

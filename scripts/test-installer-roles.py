@@ -220,6 +220,33 @@ class RoleInstaller(unittest.TestCase):
         self.assertIn("desktop user", self.run_cli("--yes", "--enable-kms", status=1))
         self.no_changes()
 
+    def test_select_start_before_sign_in_and_apply_with_enter(self):
+        # The completion suite exercises real helper logic at this boundary.
+        python = self.bin / "python3"
+        python.unlink()
+        python.write_text(f"""#!{sys.executable}
+import json, os, sys
+from pathlib import Path
+if len(sys.argv) > 2 and sys.argv[2].endswith('/finish-host.py'):
+    Path(os.environ['FIXTURE'], 'finish-args.json').write_text(json.dumps(sys.argv[3:]))
+    print('Polaris is set to start before sign-in for player.')
+else:
+    os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
+""")
+        python.chmod(0o755)
+        down = "\x1b[B"
+        opts = "Host options [Enter ="
+        view = self.terminal([
+            (CHOOSER, "\n"), (REVIEW, "\n"), (opts, down + "\n"),
+            (opts, down + "\n"), (REVIEW, "\n"),
+        ], args=["--plain"])
+        args = json.loads((self.case / "finish-args.json").read_text())
+        self.assertEqual(args[0], "options-now")
+        self.assertEqual(args[6:9], ["0", "1", "dnf"])
+        self.assertNotIn("polaris-kms", self.state["packages"])
+        self.assertNotIn("polaris (in your desktop session)", view)
+        self.assertNotIn("\nOptional:\n", view)
+
     def mascot_frame(self, args=(), size=(80, 24), prompt="Choose a role [1/2/3, Enter = host, q = quit]: ",
                      argv=None, review=False):
         steps = [(prompt, "1\n"), (REVIEW, "q\n")] if review else [(prompt, "q\n")]
@@ -728,7 +755,7 @@ class RoleInstaller(unittest.TestCase):
         python.write_text(f"""#!{sys.executable}
 import os, sys
 if len(sys.argv) > 2 and sys.argv[2].endswith('/finish-host.py'):
-    star, check = sys.argv[-2:]
+    star, check = sys.argv[7:9]
     print(star + check + 'Polaris console ready')
 else:
     os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
