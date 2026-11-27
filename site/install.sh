@@ -1214,14 +1214,34 @@ else
     command -v "$tool" >/dev/null 2>&1 || nova_reason="$tool is unavailable for the per-user signed Flatpak."
   done
 fi
-host_action='Stream from this PC'
-play_action='Play on this device'
+host_action='Stream games from this PC'
+play_action='Play games from another PC'
+both_action='Do both'
 role_separator=' - '
 if [ "$fancy" -eq 1 ] && [ "$utf8" -eq 1 ]; then
   role_separator=' — '
 fi
 host_label="$host_action${role_separator}Polaris"
 play_label="$play_action${role_separator}Nova"
+both_label="$both_action${role_separator}Polaris + Nova"
+
+# Only the foreground guided terminal gets the brief North Star. Pass these
+# same frames to the host's completion helper, which can also run at login.
+ready_star='' ready_check='[ok] '
+if [ "$fancy" -eq 1 ] && [ "$utf8" -eq 1 ]; then
+  ready_check="${c_ok}✓${c_off} "
+  if [ "$guided" -eq 1 ] && [ "$live" -eq 1 ]; then ready_star="${esc}[1;36m✦${c_off}"; fi
+fi
+
+verified_ready() {
+  if [ -n "$ready_star" ]; then
+    printf '%s' "$ready_star"
+    sleep 0.08 2>/dev/null || :
+    printf '\r'
+  fi
+  printf '%s%s\n' "$ready_check" "$1"
+  log_line "$1"
+}
 
 has_host() { [ "$role" = host ] || [ "$role" = both ]; }
 has_client() { [ "$role" = client ] || [ "$role" = both ]; }
@@ -1390,9 +1410,10 @@ manage_nova() {
   if [ -z "$nova_before" ]; then say "Installed Nova $channel ($after)."
   elif [ "$after" = "$nova_before" ]; then say "Nova $channel was already installed at $after."
   else say "Updated Nova $channel from $nova_before to $after."; fi
-  say "Play on this PC - open Nova: $(nova_launch)"
   nova_process_state
-  say 'Choose your streaming PC in Nova. The installer did not open a window or test pairing.'
+  verified_ready 'Nova installation verified'
+  say "Open Nova: $(nova_launch)"
+  say 'In Nova, choose the PC you want to play from.'
 }
 
 # Keep the same completion code for this boot and the next desktop login.
@@ -1431,6 +1452,7 @@ helper = user_state / "finish-host.py"
 mode, target, guided = sys.argv[1:4]
 log_path = sys.argv[4] if len(sys.argv) > 4 else ""
 interactive = guided == "1"
+star, check = sys.argv[5:7] if len(sys.argv) >= 7 else ("", "[ok] ")
 
 
 def run(*args, check=True):
@@ -1610,11 +1632,18 @@ def start_desktop():
                 raise RuntimeError(f"The Polaris console did not answer on local port {port}.")
             time.sleep(0.5)
     url = f"https://localhost:{port}/"
-    print(f"Polaris is ready at {url}", flush=True)
     completed = target or "desktop"
     if mode == "now" and queued_target() == "desktop":
         completed = "desktop"
     clear_login_job(completed)
+    if star and sys.stdout.isatty():
+        print(star, end="", flush=True)
+        time.sleep(0.08)
+        print("\r", end="")
+    print(f"{check}Polaris console ready\n  {url}", flush=True)
+    if log_path:
+        with open(log_path, "a") as stream:
+            print(f"Polaris console ready\n  {url}", file=stream)
     opener = shutil.which("xdg-open")
     if interactive and opener and not os.environ.get("SSH_CONNECTION") and (
             os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY")):
@@ -1657,9 +1686,9 @@ POLARIS_FINISH
       trap '\''rm -f -- "$program"'\'' EXIT
       cat > "$program"
       python3 -I "$program" "$@"
-    ' sh "$1" "${2:-}" "$guided" < "$finish_program"
+    ' sh "$1" "${2:-}" "$guided" "" "$ready_star" "$ready_check" < "$finish_program"
   else
-    python3 -I "$finish_program" "$1" "${2:-}" "$guided" "$log_file"
+    python3 -I "$finish_program" "$1" "${2:-}" "$guided" "$log_file" "$ready_star" "$ready_check"
   fi
 }
 
@@ -1734,7 +1763,7 @@ role_reason() {
 
 plan_summary() {
   say ''
-  case "$role" in host) title="$host_label" ;; client) title="$play_label" ;; both) title='Both on this PC - Polaris and Nova' ;; esac
+  case "$role" in host) title="$host_label" ;; client) title="$play_label" ;; both) title="$both_label" ;; esac
   if [ "$operation" = uninstall ]; then action=Uninstall; else action='Install or update'; fi
   say "$action | $title"
   if has_host; then
@@ -1777,10 +1806,70 @@ plan_summary() {
   fi
 }
 
+# Draw the short review from the exact package inventory used by the dry run.
+short_review() {
+  if has_host; then
+    if [ "$operation" = uninstall ]; then
+      say "Polaris $sep All users $sep Administrator access"
+      if [ -n "$targets" ]; then say "  Remove $targets. Keep settings, pairing and library."
+      else say '  Already absent. Keep settings, pairing and library.'; fi
+      [ "$manager" != pacman ] || say '  The package hook also removes its Spaces security setup if present.'
+      [ "$ostree" -eq 0 ] || [ -z "$targets" ] || say '  Removal takes effect after a restart.'
+    else
+      say "Polaris $sep All users $sep Administrator access for system changes"
+      if [ "$manager" = rpm-ostree ]; then
+        if [ "$pending_rpm" != - ] && [ "$pending_rpm" != "$boot_rpm" ]; then
+          say '  Polaris is staged. Restart to use the new deployment.'
+        elif [ "$pending_rpm" != - ] || { [ "$pending_checksum" = - ] && [ "$boot_rpm" != - ]; }; then
+          say '  Use Polaris on the current boot.'
+        elif [ "$pending_checksum" != - ] || [ "$pristine_boot" -eq 0 ]; then
+          say '  Layer the signed host package for the next boot. Restart required.'
+        else
+          say '  Install the signed host package. Apply additions live when possible.'
+        fi
+        if [ "$run_setup" -eq 1 ]; then
+          say '  Set up input and start the Polaris desktop service.'
+          say '  If a restart is needed, setup resumes at the next desktop login.'
+        else say '  Package only. Leave host setup for later.'; fi
+      else
+        if [ -n "$installed_before" ]; then say "  Check for updates to the installed host ($installed_before)."
+        else say '  Install the signed host package.'; fi
+        [ "$manager" != pacman ] || say '  Arch requires a full system upgrade, including other installed packages.'
+        if [ "$run_setup" -eq 1 ]; then say '  Set up host input when the running kernel is ready.'
+        else say '  Package only. Leave host setup for later.'; fi
+      fi
+    fi
+  fi
+  if has_client; then
+    case "$channel" in stable) channel_label=Stable ;; beta) channel_label=Beta ;; esac
+    say "Nova $channel_label $sep Your account $sep No administrator access"
+    if [ "$operation" = uninstall ]; then
+      if [ -n "$nova_before" ]; then say '  Remove this branch. Keep other branches, settings and pairing.'
+      else say '  Already absent for this account. Keep settings and pairing.'; fi
+    else
+      if [ -n "$nova_before" ]; then say '  Check for updates to the installed player.'
+      else say '  Install the signed player. A second branch can change the desktop default.'; fi
+      [ "$runtime_present" -eq 1 ] || say '  Add the KDE runtime from Flathub. Add missing user sources as needed.'
+      say '  Uses display, GPU, controllers, audio and network. Can access local gaming files.'
+    fi
+  fi
+}
+
+settle_review_heading() {
+  if [ "$highlight" -eq 1 ]; then printf '\r%s[K' "$esc"; fi
+  printf '%s%s%s\n' "$c_bold" "$review_title" "$c_off"
+}
+
 review_commands() (
   dry_run=1
   review_only=1
-  run_selection
+  run_selection || exit "$?"
+  # stdout is the command snapshot retained for Details and the Apply check.
+  # fd 3 is the guided terminal. Nothing draws over an error or a password.
+  if [ "${1:-}" = preview ]; then
+    settle_review_heading >&3
+    short_review >&3
+  fi
 )
 
 cancel() {
@@ -1792,14 +1881,26 @@ answer() {
   IFS= read -r choice <&5 || cancel
 }
 
+role_option() {
+  line="  $1  $2$role_separator$3${4:+ (unavailable)}"
+  if [ "${#line}" -le "$role_columns" ]; then say "$line"; return; fi
+  line="  $1 "
+  for word in $2; do
+    if [ $(( ${#line} + 1 + ${#word} )) -gt "$role_columns" ]; then
+      say "$line"
+      line='    '
+    fi
+    line="$line $word"
+  done
+  say "$line"
+  say "     $3"
+  if [ -n "$4" ]; then say '     (unavailable)'; fi
+}
+
 choose_role() {
   role_columns="$(term_columns)"
-  picker_separator="$role_separator"
-  if [ "$role_columns" -lt 34 ]; then
-    picker_separator='
-     '
-  fi
   say ''
+  say 'What do you want to do on this PC?'
   if [ "$fancy" -eq 1 ] && [ "$utf8" -eq 1 ] && [ "$role_columns" -ge 40 ]; then
     # Static 25-column trace of the raised-hand figure in Polaris/polaris.png.
     printf '%s\n' '  ⢀⣴⣦
@@ -1818,12 +1919,12 @@ choose_role() {
   fi
   while :; do
     say ''
-    say "  1  $host_action${picker_separator}Polaris${host_reason:+ (unavailable)}"
+    role_option 1 "$host_action" Polaris "$host_reason"
     [ -z "$host_reason" ] || note "$host_reason"
-    say "  2  $play_action${picker_separator}Nova${nova_reason:+ (unavailable)}"
+    role_option 2 "$play_action" Nova "$nova_reason"
     [ -z "$nova_reason" ] || note "$nova_reason"
     why="${host_reason}${nova_reason}"
-    say "  3  Both on this PC${why:+ (unavailable)}"
+    role_option 3 "$both_action" 'Polaris + Nova' "$why"
     role_prompt="Choose a role [1/2/3, Enter = $role, q = quit]:"
     if [ "$role_columns" -le "${#role_prompt}" ]; then
       say "Enter = $role, q = quit"
@@ -1847,53 +1948,74 @@ interactive_review() {
     reviewed_ostree_state=''
     why="$(role_reason)"
     if [ -n "$why" ]; then say "$why"; choose_role; continue; fi
+    case "$role" in host) review_title="$host_action" ;; client) review_title="$play_action" ;; both) review_title="$both_action" ;; esac
+    say ''
+    highlight=0
+    if [ "$live" -eq 1 ] && [ "$(term_columns)" -gt "${#review_title}" ]; then
+      # Borrow only the time already spent reading package state. Typeahead
+      # stays with the terminal, even when the next key is entered immediately.
+      highlight=1
+      printf '%s%s%s' "${esc}[1;36m" "$review_title" "$c_off"
+    fi
     valid=1
-    plan="$(review_commands)" || valid=0
-    printf '%s\n' "$plan"
-    plan_summary
-    options='b = back to roles, q = quit'
-    if [ "$operation" = install ] && has_host; then options="h = edit host setup, $options"; fi
-    if has_client; then options="c = edit Nova channel, $options"; fi
-    [ "$valid" -eq 1 ] || say 'Resolve the issue above or choose another role.'
+    if ! plan="$(review_commands preview 2>&1)"; then
+      valid=0
+      settle_review_heading
+      printf '%s\n' "$plan"
+      say 'Resolve the issue above or choose another role.'
+    fi
+    options='d = Details, b = back, q = quit'
     if [ "$valid" -eq 1 ]; then options="a = Apply, $options"; fi
-    answer "Review [$options]:"
-    case "$choice" in
-      a|A|apply|Apply)
-        [ "$valid" -eq 1 ] || continue
-        # An edit, or an independent install while the review was open, can
-        # change the package list. Only apply a plan the player actually saw.
-        if [ "$operation" = install ] && has_host && [ "$manager" = rpm-ostree ]; then
-          reviewed_ostree_state="$(read_ostree_target && printf '%s\n' "$ostree_state")" || continue
-        fi
-        current="$(review_commands)" && [ "$current" = "$plan" ] && return 0
-        say 'The plan changed. Review it again before applying.' ;;
-      b|B|back) choose_role ;;
-      h|H) if [ "$operation" = install ] && has_host; then run_setup=$((1 - run_setup)); fi ;;
-      c|C) if has_client; then
-          if [ "$channel" = stable ]; then channel=beta; else channel=stable; fi
-        fi ;;
-      q|Q|quit) cancel ;;
-    esac
+    while :; do
+      answer "Review [$options]:"
+      case "$choice" in
+        a|A|apply|Apply)
+          [ "$valid" -eq 1 ] || continue
+          if [ "$operation" = install ] && has_host && [ "$manager" = rpm-ostree ]; then
+            reviewed_ostree_state="$(read_ostree_target && printf '%s\n' "$ostree_state")" || break
+          fi
+          current="$(review_commands 2>&1)" && [ "$current" = "$plan" ] && return 0
+          say 'The plan changed. Review it again before applying.'
+          break ;;
+        d|D|details)
+          system_details
+          plan_summary
+          printf '%s\n' "$plan"
+          if [ "$operation" = install ] && has_host; then say 'h = edit host setup'; fi
+          if has_client; then say "c = edit Nova channel (currently $channel)"; fi ;;
+        b|B|back) choose_role; break ;;
+        h|H) if [ "$operation" = install ] && has_host; then run_setup=$((1 - run_setup)); break; fi ;;
+        c|C) if has_client; then
+            if [ "$channel" = stable ]; then channel=beta; else channel=stable; fi
+            break
+          fi ;;
+        q|Q|quit) cancel ;;
+      esac
+    done
   done
+}
+
+system_details() {
+  say "Edition: ${edition:-unknown} | Desktop: ${XDG_CURRENT_DESKTOP:-${DESKTOP_SESSION:-unknown}} | Architecture: $arch"
+  say "Host manager: ${manager:-no supported route} | Polaris repository: $BASE_URL"
+  [ -z "$host_reason" ] || say "Host route unavailable: $host_reason"
+  if command -v flatpak >/dev/null 2>&1; then flatpak_status=detected; else flatpak_status=unavailable; fi
+  say "Player manager: Flatpak ($flatpak_status, per user) | Signed channel: $NOVA_FEED"
+  say "Manual host: $host_manual"
+  say "Manual player: $nova_manual"
 }
 
 banner='Polaris + Nova installer'
 if [ "$guided" -eq 0 ] && [ "$role" = host ]; then banner='Polaris installer'; fi
 printf '%s%s%s %s %s\n' "$c_bold" "$banner" "$c_off" "$sep" "${PRETTY_NAME:-$distro}"
-say "Edition: ${edition:-unknown} | Desktop: ${XDG_CURRENT_DESKTOP:-${DESKTOP_SESSION:-unknown}} | Architecture: $arch"
-say "Host manager: ${manager:-no supported route} | Polaris repository: $BASE_URL"
-[ -z "$host_reason" ] || say "Host route unavailable: $host_reason"
-if command -v flatpak >/dev/null 2>&1; then flatpak_status=detected; else flatpak_status=unavailable; fi
-say "Player manager: Flatpak ($flatpak_status, per user) | Signed channel: $NOVA_FEED"
-say "Manual host: $host_manual"
-say "Manual player: $nova_manual"
+if [ "$guided" -eq 0 ] || { [ -n "$host_reason" ] && [ -n "$nova_reason" ]; }; then system_details; fi
 [ "$dry_run" -eq 0 ] || say 'Dry run: nothing will be changed.'
 
 if [ "$guided" -eq 1 ]; then
   [ -z "$host_reason" ] || [ -z "$nova_reason" ] || die "No supported role. $host_reason $nova_reason"
   if ( : </dev/tty ) 2>/dev/null; then exec 5</dev/tty; else die 'No keyboard terminal. Use --dry-run or --yes with an explicit role.'; fi
   if [ "$selected_role" -eq 0 ] && [ -n "$host_reason" ] && [ -z "$nova_reason" ]; then role=client; fi
-  interactive_review
+  interactive_review 3>&1
   exec 5<&-
 else
   why="$(role_reason)"
