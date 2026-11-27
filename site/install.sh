@@ -613,14 +613,16 @@ try:
     def binding(requests):
         context["requested-packages"] = sorted(requests)
         return hashlib.sha256(json.dumps(context, sort_keys=True).encode()).hexdigest()
-    print(boot_id, target_id if waiting else "-", identity(live, "polaris"), identity(staged, "polaris"),
-          identity(live, "polaris-kms"), identity(staged, "polaris-kms"), int(pristine), action,
-          binding(requested), binding(set(requested).union(missing)), *missing)
+    fields = (boot_id, target_id if waiting else "-", identity(live, "polaris"), identity(staged, "polaris"),
+              identity(live, "polaris-kms"), identity(staged, "polaris-kms"), int(pristine), action,
+              binding(requested), binding(set(requested).union(missing)), *missing)
+    review = json.dumps((fields, boot["unlocked"], boot.get("live-replaced"))).encode()
+    print(hashlib.sha256(review).hexdigest(), *fields)
 except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, IndexError) as exc:
     sys.exit(f"Could not verify the rpm-ostree deployment: {exc}")
 PY
 )" || die 'Deployment state is unknown. Polaris installation stopped.'
-  read -r boot_checksum pending_checksum boot_rpm pending_rpm boot_kms pending_kms pristine_boot \
+  read -r deployment_review boot_checksum pending_checksum boot_rpm pending_rpm boot_kms pending_kms pristine_boot \
     ostree_action layer_base expected_layer_base missing_packages <<EOF
 $ostree_state
 EOF
@@ -695,6 +697,7 @@ layer_ostree_package() {
     [ "$ostree_state" = "$reviewed_state" ] || die 'The deployment changed before layering. Review the installer again.'
   fi
   before_boot="$boot_checksum" before_pending="$pending_checksum" expected_base="$expected_layer_base" before_pristine="$pristine_boot"
+  before_packages="$boot_packages"
   # The deployment reader emits only missing names from its fixed package list.
   # shellcheck disable=SC2086
   sudo_run_live rpm-ostree install --idempotent $missing_packages
@@ -713,10 +716,12 @@ layer_ostree_package() {
   fi
 
   read_ostree_target
-  [ "$before_boot" = "$boot_checksum" ] && [ "$expected_base" = "$layer_base" ] ||
-    die 'The base image or other package requests changed during layering. Review the pending deployment before continuing.'
+  [ "$before_boot" = "$boot_checksum" ] && [ "$before_packages" = "$boot_packages" ] ||
+    die 'The booted deployment changed during layering. Review the installer again.'
   [ "$pending_checksum" != - ] && [ "$ostree_action" != layer ] ||
     die 'The layering transaction returned without a verified staged Polaris RPM for every selected package.'
+  [ "$expected_base" = "$layer_base" ] ||
+    die 'The base image or other package requests changed during layering. Review the pending deployment before continuing.'
   step_done "$pending_packages staged"
   if [ "$ostree_action" = now ]; then
     complete_ostree_package now
@@ -2155,7 +2160,9 @@ run_selection() {
         note "Keep the pending deployment: $pending_checksum (Polaris: $pending_packages)."
       fi
       if [ "${enable_kms:-0}" -eq 1 ] && [ "$review_only" -eq 1 ]; then
-        note "Reviewed boot and package requests: $boot_checksum $layer_base"
+        # Apply compares the two command previews. Even when both would defer
+        # to the same stage, a changed boot or request set requires review.
+        note "Deployment review ID: $deployment_review"
       fi
       case "$ostree_action" in
         now) complete_ostree_package now ;;
