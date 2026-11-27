@@ -794,13 +794,11 @@ verify_kms_packages() {
   note "Verified polaris and polaris-kms at $pair_version."
 }
 
-install_fedora() {
-  need curl
+configure_fedora_repo() {
   # dnf offers the key from gpgkey= and waits for an answer. A script cannot
   # answer it, and repo_gpgcheck=1 means an unanswered prompt fails the metadata
   # check rather than installing anything, so the key goes in explicitly. The
   # import is the file just checked, not a second download.
-  check_fedora_key
   # rpm keeps its database under /usr, which an ostree host mounts read-only, so
   # rpm --import fails there ("can't create transaction lock ... Read-only file
   # system"). rpm-ostree does not need it: it reads gpgkey= from the repository
@@ -824,6 +822,12 @@ install_fedora() {
   fedora_repo_file | show_file
   sudo_run install -m 0644 "$key_root/polaris.repo" /etc/yum.repos.d/polaris.repo
   step_done 'written'
+}
+
+install_fedora() {
+  need curl
+  check_fedora_key
+  configure_fedora_repo
   if [ "$ostree" -eq 1 ]; then
     layer_ostree_package
     return
@@ -913,8 +917,7 @@ arch_append_section() {
   { printf '\n[polaris]\n'; arch_section_lines; } | ${SUDO:+$SUDO} tee -a /etc/pacman.conf >/dev/null
 }
 
-install_arch() {
-  need curl
+read_arch_section() {
   # Appending twice gives pacman a duplicated [polaris] repository, and pasting
   # the block again is exactly what someone does when a step looks like it
   # failed. The guard is why this script is safe to re-run.
@@ -925,9 +928,16 @@ install_arch() {
     need awk
     check_arch_section
   fi
+}
+
+configure_arch_repo() {
   step 1 'Signing key' "pinned fingerprint $FINGERPRINT"
-  show_command "curl -fsSL $BASE_URL/polaris.gpg | ${SUDO:+$SUDO }pacman-key --add -"
-  [ "$dry_run" -eq 1 ] || logged 0 arch_add_key
+  if [ "$#" -eq 1 ]; then
+    sudo_run pacman-key --add "$1"
+  else
+    show_command "curl -fsSL $BASE_URL/polaris.gpg | ${SUDO:+$SUDO }pacman-key --add -"
+    [ "$dry_run" -eq 1 ] || logged 0 arch_add_key
+  fi
   sudo_run pacman-key --lsign-key "$FINGERPRINT"
   step_done 'added, and signed locally so pacman trusts it'
   step 2 'Repository' '/etc/pacman.conf'
@@ -942,6 +952,12 @@ install_arch() {
     [ "$dry_run" -eq 1 ] || logged 0 arch_append_section
     step_done 'section added'
   fi
+}
+
+install_arch() {
+  need curl
+  read_arch_section
+  configure_arch_repo
   # -Syu, not -Sy. Refreshing the databases and installing one package on top is
   # a partial upgrade, which Arch does not support: Polaris and what it pulls in
   # come from the new databases while the rest of the system stays on the old
@@ -972,6 +988,193 @@ install_arch() {
     sudo_run_live pacman -Syu --noconfirm || pacman_stopped 'pacman -Syu'
   fi
   if [ "${enable_kms:-0}" -eq 1 ]; then verify_kms_packages; fi
+}
+
+# Public release assets are named by the publisher. Only the tag and digests
+# cross the discovery/review boundary. Never accept a URL or a shell command.
+read_host_beta_offer() {
+  IFS='|' read -r beta_tag host_sha kms_sha host_sig kms_sig <<EOF
+${host_beta_offer:-}
+EOF
+  [ "$beta_tag|$host_sha|$kms_sha|$host_sig|$kms_sig" = "${host_beta_offer:-}" ] &&
+    printf '%s\n' "$beta_tag" | LC_ALL=C grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+-beta\.[0-9]+$' &&
+    valid_commit "$host_sha" && valid_commit "$kms_sha" ||
+    die 'Could not verify the selected Polaris Beta release.'
+  beta_number=${beta_tag#v}
+  beta_label=${beta_number#*-}
+  beta_number=${beta_number%-*}
+  case "$manager" in
+    dnf|rpm-ostree)
+      case "$VERSION_ID" in 44|45) ;; *) die 'No guided Fedora Beta for this version.' ;; esac
+      [ "$host_sig|$kms_sig" = '-|-' ] || die 'Unexpected Fedora Beta signature identity.'
+      beta_suffix="fedora$VERSION_ID-x86_64.rpm"
+      beta_version="$beta_number~$beta_label-1" ;;
+    pacman)
+      valid_commit "$host_sig" && valid_commit "$kms_sig" || die 'Missing Arch Beta signature identity.'
+      beta_suffix='arch-x86_64.pkg.tar.zst'
+      beta_version="$beta_number$beta_label-1" ;;
+    *) die 'No guided Polaris Beta package for this host.' ;;
+  esac
+  [ "$arch" = x86_64 ] && [ -z "$host_reason" ] || die 'No guided Polaris Beta package for this host.'
+  beta_url="https://github.com/papi-ux/polaris/releases/download/$beta_tag"
+}
+
+fetch_host_asset() {
+  run curl --proto '=https' --proto-redir '=https' --location --fail --silent --show-error \
+    --connect-timeout 10 --max-time 300 --output "$key_root/$1" "$beta_url/$1" ||
+    die "Could not download $1 for $beta_tag."
+  show_command "sha256sum $(command_words "$key_root/$1")"
+  note "Expected SHA-256: $2"
+  [ "$dry_run" -eq 0 ] || return 0
+  actual=$(sha256sum < "$key_root/$1") || die "Could not read $1."
+  [ "${actual%% *}" = "$2" ] || die "The downloaded $1 does not match the reviewed release."
+}
+
+prepare_arch_beta_key() {
+  need gpg
+  need bsdtar
+  need vercmp
+  read_arch_section
+  if [ "$dry_run" -eq 1 ]; then key_root="${TMPDIR:-/tmp}/polaris-beta.XXXXXX"
+  else
+    key_dir=$(mktemp -d "${TMPDIR:-/tmp}/polaris-beta.XXXXXX") || die 'Could not prepare the release verification directory.'
+    case "$key_dir" in /*) ;; *) key_dir="$PWD/$key_dir" ;; esac
+    key_root=$key_dir
+  fi
+  key_file="$key_root/pinned.gpg"
+  run mkdir -m 0700 "$key_root/gnupg"
+  run curl --proto '=https' --proto-redir '=https' -fsSL --output "$key_root/polaris.gpg" "$BASE_URL/polaris.gpg"
+  run gpg --no-options --batch --homedir "$key_root/gnupg" --import "$key_root/polaris.gpg"
+  # Only this exact primary key is exported for pacman. Signatures below
+  # also have to verify against it, even if the download contained extra keys.
+  run gpg --no-options --batch --homedir "$key_root/gnupg" --output "$key_file" --export "$FINGERPRINT"
+  [ "$dry_run" -eq 1 ] || [ -s "$key_file" ] || die 'The Polaris signing key is missing.'
+}
+
+verify_beta_asset() {
+  beta_pkg=$1 beta_asset=$2
+  fetch_host_asset "$beta_asset" "$3"
+  beta_file="$key_root/$beta_asset"
+  if [ "$manager" = pacman ]; then
+    fetch_host_asset "$beta_asset.sig" "$4"
+    run gpg --no-options --batch --homedir "$key_root/gnupg" --no-auto-key-retrieve \
+      --assert-signer "$FINGERPRINT" --verify "$beta_file.sig" "$beta_file" ||
+      die "The Polaris publisher signature on $beta_asset could not be verified."
+    show_command "bsdtar -xOf $(command_words "$beta_file") .PKGINFO"
+    if [ "$dry_run" -eq 0 ]; then
+      pkginfo=$(bsdtar -xOf "$beta_file" .PKGINFO) || die "Could not read $beta_asset."
+      for field in "pkgname = $beta_pkg" "pkgver = $beta_version" 'arch = x86_64'; do
+        value=$(printf '%s\n' "$pkginfo" | grep "^${field%% = *} = " || :)
+        [ "$value" = "$field" ] || die "$beta_asset has unexpected package metadata (expected $field)."
+      done
+    fi
+  else
+    run rpmkeys --root "$key_root" --noplugins --define '_pkgverify_level all' --checksig "$beta_file" ||
+      die "The Polaris publisher signature or payload on $beta_asset could not be verified."
+    show_command "rpm -qp --qf '%{NAME}|%{EPOCHNUM}:%{VERSION}-%{RELEASE}|%{ARCH}|%{SHA256HEADER}' $(command_words "$beta_file")"
+    if [ "$dry_run" -eq 0 ]; then
+      meta=$(rpm --root "$key_root" --noplugins -qp --qf '%{NAME}|%{EPOCHNUM}:%{VERSION}-%{RELEASE}|%{ARCH}|%{SHA256HEADER}' "$beta_file") ||
+        die "Could not read $beta_asset."
+      header=${meta##*|}
+      valid_commit "$header" && [ "$meta" = "$beta_pkg|0:$beta_version|x86_64|$header" ] ||
+        die "$beta_asset does not contain the expected $beta_pkg $beta_version x86_64 RPM."
+      case "$beta_pkg" in polaris) beta_host_header=$header ;; polaris-kms) beta_kms_header=$header ;; esac
+    fi
+  fi
+  note "Package: $beta_pkg $beta_version (x86_64)"
+}
+
+# rpm -q and pacman -Q <name> both fail on absence and on database errors.
+# Enumerate once so absence, an unreadable database and a multilib collision
+# cannot be mistaken for each other. Keep epochs in the downgrade check.
+read_beta_inventory() {
+  if [ "$manager" = pacman ]; then
+    installed_rows=$(pacman -Q) || die 'Could not read the pacman inventory.'
+    beta_inventory=$(printf '%s\n' "$installed_rows" | awk '$1 == "polaris" || $1 == "polaris-kms" {print $1, $2}')
+  else
+    beta_inventory=$(rpm -qa --qf '%{NAME} %{EPOCHNUM}:%{VERSION}-%{RELEASE} %{ARCH} %{SHA256HEADER}\n' polaris polaris-kms) ||
+      die 'Could not read the RPM inventory.'
+  fi
+  printf '%s\n' "$beta_inventory" | awk -v arch="$manager" '
+    NF == 0 {next}
+    $1 != "polaris" && $1 != "polaris-kms" {exit 1}
+    seen[$1]++ || (arch == "pacman" ? NF != 2 : NF != 4 || $3 != "x86_64") {exit 1}
+  ' || die 'Ambiguous installed Polaris packages. Review the package inventory.'
+  beta_want_kms=$enable_kms
+  while read -r name installed ignored; do
+    [ -n "$name" ] || continue
+    [ "$name" != polaris-kms ] || beta_want_kms=1
+    if [ "$manager" = pacman ]; then newer=$(vercmp "$installed" "$beta_version")
+    else
+      newer=$(BETA_INSTALLED="$installed" BETA_WANTED="0:$beta_version" rpm --eval \
+        '%{lua:print(rpm.ver(os.getenv("BETA_INSTALLED")) > rpm.ver(os.getenv("BETA_WANTED")) and 1 or 0)}')
+    fi
+    case "$newer" in 0|-1) ;; 1) die "Installed $name $installed is newer than $beta_tag. It was kept." ;;
+      *) die 'Could not compare the installed and selected Polaris versions.' ;; esac
+  done <<EOF
+$beta_inventory
+EOF
+}
+
+verify_beta_rpm_headers() {
+  # DNF skips an already installed equal NEVRA. A local rebuild of the same
+  # version is ambiguous, so refuse before the native transaction on a retry.
+  while read -r name version machine header; do
+    [ "$version" = "0:$beta_version" ] || continue
+    case "$name" in polaris) expected=$beta_host_header ;; polaris-kms) expected=$beta_kms_header ;; esac
+    [ "$header" = "$expected" ] || die "Installed $name $version has different package contents. Review it before replacing it."
+  done <<EOF
+$beta_inventory
+EOF
+}
+
+install_host_beta() {
+  need sha256sum
+  read_host_beta_offer
+  if [ "$manager" = rpm-ostree ]; then die 'The local Beta layer could not be verified for this deployment.'; fi
+  read_beta_inventory
+  reviewed_inventory=$beta_inventory
+  if [ "$manager" = pacman ]; then prepare_arch_beta_key; else check_fedora_key; fi
+  host_asset="Polaris-$beta_suffix" kms_asset="Polaris-kms-$beta_suffix"
+  step 2 'Verify release packages' "$beta_tag"
+  verify_beta_asset polaris "$host_asset" "$host_sha" "$host_sig"
+  set -- "$key_root/$host_asset"
+  if [ "$beta_want_kms" -eq 1 ]; then
+    verify_beta_asset polaris-kms "$kms_asset" "$kms_sha" "$kms_sig"
+    set -- "$@" "$key_root/$kms_asset"
+  fi
+  if [ "$dry_run" -eq 0 ]; then
+    read_beta_inventory
+    [ "$reviewed_inventory" = "$beta_inventory" ] || die 'The installed Polaris packages changed during verification. Review the installer again.'
+    [ "$manager" = pacman ] || verify_beta_rpm_headers
+  fi
+  if [ "$manager" = dnf ]; then
+    configure_fedora_repo
+    step 3 'Packages' "installing Polaris $beta_tag"
+    sudo_run_live dnf install -y --no-allow-downgrade --setopt=localpkg_gpgcheck=1 "$@" || return "$?"
+  else
+    configure_arch_repo "$key_file"
+    step 3 'Packages' "full Arch upgrade, then Polaris $beta_tag"
+    sudo_run_live pacman -Syu --noconfirm || return "$?"
+    if [ "$dry_run" -eq 0 ]; then
+      read_beta_inventory
+      [ "$beta_want_kms" -eq 0 ] || [ "$#" -eq 2 ] || die 'The full upgrade changed the installed KMS helper. Review the installer again.'
+    fi
+    # Reuse the machine's complete configuration and strengthen its local
+    # file policy for this invocation, including on systems that set Never.
+    beta_conf="$key_root/pacman-beta.conf"
+    [ "$dry_run" -eq 1 ] || printf '%s\n' '[options]' 'Include = /etc/pacman.conf' '[options]' 'LocalFileSigLevel = Required TrustedOnly' > "$beta_conf"
+    sudo_run_live pacman --config "$beta_conf" -U --noconfirm "$@" || return "$?"
+  fi
+  if [ "$dry_run" -eq 0 ]; then
+    read_beta_inventory
+    if [ "$manager" = dnf ]; then verify_beta_rpm_headers; want="0:$beta_version"; else want=$beta_version; fi
+    got=$(printf '%s\n' "$beta_inventory" | awk -v v="$want" '$2 == v {print $1}' | LC_ALL=C sort)
+    wanted=polaris
+    [ "$#" -eq 1 ] || wanted="polaris${lf}polaris-kms"
+    [ "$got" = "$wanted" ] || die 'The package manager returned without the selected Polaris Beta packages. Host setup was skipped.'
+    note "Verified installed Polaris $beta_tag."
+  fi
 }
 
 # The package step's done line: what happened to Polaris, then how big the
@@ -1081,7 +1284,9 @@ labelled() {
 }
 
 install_host() {
-  if matches fedora; then
+  if [ "${host_channel:-stable}" = beta ]; then
+    install_host_beta
+  elif matches fedora; then
     install_fedora
   elif matches arch; then
     install_arch
@@ -1180,7 +1385,9 @@ install_host() {
   else
     [ -n "$installed_after" ] ||
       die "the package manager finished, but Polaris is not installed. Its output${log_file:+, in the log,} says why."
-    if [ "$installed_after" != "$installed_before" ]; then
+    if [ "${host_channel:-stable}" = beta ]; then
+      say "Installed and verified Polaris $beta_tag ($installed_after)."
+    elif [ "$installed_after" != "$installed_before" ]; then
       if [ -z "$installed_before" ]; then
         headline="Installed Polaris $installed_after."
       else
@@ -1243,7 +1450,7 @@ install_host() {
   say 'Upgrades now come with the rest of the system.'
   if [ "$enable_headless" -eq 0 ] || [ -n "$seat_command" ]; then say 'Optional:'; fi
   [ "$enable_headless" -eq 1 ] || labelled 'Background host' 15 'systemctl --user enable --now polaris'
-  if [ "$guided" -eq 0 ] && ! host_options_selected; then
+  if [ "$guided" -eq 0 ] && ! host_options_selected && [ "${host_channel:-stable}" = stable ]; then
     if matches fedora; then
       labelled 'DRM/KMS capture' 15 'sudo dnf install polaris-kms'
     else
@@ -3086,6 +3293,8 @@ run_selection() {
         [ "$pending" -eq 0 ] || die 'A deployment is already pending. Review rpm-ostree status and boot it before changing Polaris.'
       fi
       remove_host
+    elif [ "$manager" = rpm-ostree ] && [ "${host_channel:-stable}" = beta ]; then
+      install_host_beta
     elif [ "$manager" = rpm-ostree ]; then
       read_ostree_target
       if [ -n "${reviewed_ostree_state:-}" ] && [ "$ostree_state" != "$reviewed_ostree_state" ]; then
