@@ -2986,6 +2986,32 @@ settle_review_heading() {
   printf '%s%s%s\n' "$c_bold" "$review_title" "$c_off"
 }
 
+# Keep words together and indent the continuation of a plan bullet.
+print_review_summary() (
+  set -f
+  while IFS= read -r line; do
+    if [ "${#line}" -lt "$review_width" ]; then printf '%s\n' "$line"; continue; fi
+    row=''
+    indent=''
+    case "$line" in
+      "  $review_bullet "*) row="  $review_bullet "; indent='    '; line=${line#"$row"} ;;
+    esac
+    space=''
+    for word in $line; do
+      if [ -n "$space" ] && [ $((${#row} + 1 + ${#word})) -ge "$review_width" ]; then
+        printf '%s\n' "$row"
+        row=$indent
+        space=''
+      fi
+      row="$row$space$word"
+      space=' '
+    done
+    printf '%s\n' "$row"
+  done <<REVIEW_SUMMARY
+$1
+REVIEW_SUMMARY
+)
+
 # Only count single terminal rows. Counting bytes is conservative for wide glyphs.
 fitting_text_rows() (
   if [ -z "$1" ]; then printf '0\n'; return; fi
@@ -3010,7 +3036,7 @@ review_commands() (
   if [ "${1:-}" = preview ]; then
     summary="$(short_review)" || exit "$?"
     settle_review_heading >&3
-    printf '%s\n' "$summary" >&3
+    print_review_summary "$summary" >&3
     # The final record is the height of the displayed review. The caller keeps
     # the preceding command output for Details and the pre-Apply comparison.
     printf '\n'
@@ -3399,9 +3425,10 @@ interactive_review() {
     why="$(role_reason)"
     if [ -n "$why" ]; then say "$why"; choose_role; continue; fi
     case "$role" in host) review_title="$host_action" ;; client) review_title="$play_action" ;; both) review_title="$both_action" ;; esac
+    review_width="$(term_columns)"
     say ''
     highlight=0
-    if [ "$live" -eq 1 ] && [ "$(term_columns)" -gt "${#review_title}" ]; then
+    if [ "$live" -eq 1 ] && [ "$review_width" -gt "${#review_title}" ]; then
       # Borrow only the time already spent reading package state. Typeahead
       # stays with the terminal, even when the next key is entered immediately.
       highlight=1

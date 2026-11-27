@@ -389,12 +389,13 @@ else:
             with self.subTest(width=width):
                 view = self.terminal([(REVIEW, "q\n")], args=["--role", "host", *args], size=(width, 24))
                 text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", view)
-                self.assertRegex(text, r"[•-] Check for updates to the installed host \(1\.5\.0-1\)")
+                self.assertRegex(text.replace("\n    ", " "), r"[•-] Check for updates to the installed host \(1\.5\.0-1\)")
                 self.assertIn("optional.\n\nChoose an action\n"
                               "  [a]  Apply\n> [o]  Host options\n  [d]  View details\n\n"
                               "  [b]  Back to roles\n  [q]  Quit\n", text)
                 if args:
                     self.assertNotIn("\x1b", view)
+                    self.assertIn("  - Check for updates to the\n    installed host (1.5.0-1).", text)
                 self.no_changes()
 
     def test_shrinking_review_keeps_every_shortcut_and_current_choice(self):

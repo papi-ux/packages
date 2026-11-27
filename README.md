@@ -117,7 +117,7 @@ commands, sources, package IDs, access and manual guides. Use `h` to change
 host setup, `c` to change the Nova branch, `b` for roles and `q` to quit.
 Select **Apply** and press Enter, or use `a`.
 For **Play games from another PC**, the install review highlights **Apply**.
-Opening Details returns the highlight to **Apply** when the plan is ready.
+Opening **View details** returns the highlight to **Apply** when the plan is ready.
 
 On **Stream games from this PC** or **Do both**, select **Host options**.
 Toggle either choice with Enter or Space, then choose **Done** to review it.
