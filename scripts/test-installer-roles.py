@@ -390,21 +390,40 @@ else:
                 view = self.terminal([(REVIEW, "q\n")], args=["--role", "host", *args], size=(width, 24))
                 text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", view)
                 self.assertRegex(text.replace("\n    ", " "), r"[•-] Check for updates to the installed host \(1\.5\.0-1\)")
+                focus = "  " if args else "> "
                 self.assertIn("optional.\n\nChoose an action\n"
-                              "  [a]  Apply\n> [o]  Host options\n  [d]  View details\n\n"
+                              f"  [a]  Apply\n{focus}[o]  Host options\n  [d]  View details\n\n"
                               "  [b]  Back to roles\n  [q]  Quit\n", text)
                 if args:
                     self.assertNotIn("\x1b", view)
                     self.assertIn("  - Check for updates to the\n    installed host (1.5.0-1).", text)
                 self.no_changes()
 
+    def test_plain_review_announces_what_enter_will_select(self):
+        self.env.update(TERM="xterm-256color", NO_COLOR="1", LC_ALL="C.UTF-8")
+        view = self.terminal([("Enter = Host options.", "\x1b[B"), ("Enter = View details.", "\n"),
+                              ("Host manager:", "q\n")], args=["--role", "host"], size=(72, 16))
+        self.assertNotIn("> [", view)
+        self.assertEqual(view.count("Host manager:"), 1)
+        self.assertIn("Nothing was changed.", view)
+        self.no_changes()
+
     def test_shrinking_review_keeps_every_shortcut_and_current_choice(self):
         self.env.update(TERM="xterm-256color", LC_ALL="C.UTF-8")
         view = self.terminal([("or letter, then Enter", "\x1b[B", (37, 13)),
                               ("Enter = View details.", "q\n")], args=["--role", "host"], size=(80, 24))
         narrow = view.split("or letter, then Enter", 1)[1]
-        self.assertIn("> [d]  View details", narrow)
+        self.assertIn("  [d]  View details", narrow)
+        self.assertNotIn("> [", narrow)
         self.assertEqual(narrow.count("[q]  Quit"), 1)
+        self.no_changes()
+
+    def test_fitting_combined_review_replaces_the_host_options_help(self):
+        self.env.update(TERM="xterm-256color", LC_ALL="C.UTF-8")
+        view = self.terminal([("> [o]  Host options", "\n"), ("Space Toggle", "d\n"),
+                              ("> [a]  Apply", "q\n")], args=["--role", "both"], size=(80, 24))
+        # The chooser and its help are retired before the combined review is redrawn.
+        self.assertRegex(view, r"(?:\x1b\[A\x1b\[K){12,}\n\x1b\[1;36mDo both")
         self.no_changes()
 
     def test_host_review_preserves_details_and_wrapped_rows(self):

@@ -2974,7 +2974,7 @@ short_review() {
       else review_note 'Already absent for this account. Keep settings and pairing.'; fi
     else
       if [ -n "$nova_before" ]; then review_note 'Check for updates to the installed player.'
-      else review_note 'Install the signed player. A second branch can change the desktop default.'; fi
+      else review_note 'Install signed Nova. A second branch can change the desktop default.'; fi
       [ "$runtime_present" -eq 1 ] || review_note 'Add the KDE runtime from Flathub. Add missing user sources as needed.'
       review_note 'Uses display, GPU, controllers, audio, network and local gaming files.'
     fi
@@ -3097,7 +3097,7 @@ paint_panel() {
       if [ "$panel_key" = b ]; then panel_frame="$panel_frame$panel_clear$lf"; fi
       panel_label="[$panel_key]  $panel_label"
     fi
-    if [ "$panel_key" = "$active" ]; then
+    if [ "$panel_key" = "$active" ] && { [ "$panel_kind" != review ] || [ "$panel_active" -eq 1 ]; }; then
       panel_line="$c_focus> $panel_label$c_off"
     else
       panel_line="  $panel_label"
@@ -3256,12 +3256,12 @@ answer() {
         fi
         if [ "$selection_drawn" -eq 1 ]; then printf '\r%s[K' "$esc"
         else printf '\n'; fi
-        label=${item#*|}
-        if [ "$panel_kind" = review ]; then label="[$active]  $label"; fi
-        printf '  > %s ' "$label"
+        if [ "$panel_kind" = review ]; then selection_line="Enter = ${item#*|}."
+        else selection_line="  > ${item#*|}"; fi
+        printf '%s ' "$selection_line"
         # A wrapped hint spans multiple terminal rows and cannot be erased as one line.
         selection_drawn=0
-        if [ "$live" -eq 1 ] && [ $((${#label} + 5)) -lt "$(term_columns)" ]; then selection_drawn=1; fi
+        if [ "$live" -eq 1 ] && [ $((${#selection_line} + 1)) -lt "$(term_columns)" ]; then selection_drawn=1; fi
         break
       fi
     done
@@ -3298,7 +3298,8 @@ host_options() {
   focus=k
   panel_kind=checkboxes
   help_text="$(host_options_help)"
-  printf '%s\n' "$help_text"
+  review_width="$(term_columns)"
+  print_review_summary "$help_text"
   help_rows="$(fitting_text_rows "$review_size" "$help_text")"
   if [ "$closed_panel_size" != "$review_size" ] || [ "$help_rows" -eq 0 ]; then review_rows=0; fi
   while :; do
@@ -3455,10 +3456,11 @@ interactive_review() {
         request_image=${request_info% *}
         request_kind=${request_info##* }
         case "$request_kind" in
-          ready) review_note 'KMS capture is ready. Choose Finish request to apply it.' ;;
-          ready-both) review_note 'Finish your saved request for KMS capture and startup before sign-in.' ;;
-          *) review_note 'KMS capture: Waiting for a compatible Polaris update.' ;;
+          ready) request_note='KMS capture is ready. Choose Finish request to apply it.' ;;
+          ready-both) request_note='Finish your saved request for KMS capture and startup before sign-in.' ;;
+          *) request_note='KMS capture: Waiting for a compatible Polaris update.' ;;
         esac
+        print_review_summary "  $review_bullet $request_note"
         review_rows=0
         set -- 'x|Cancel request' "$@"
         case "$request_kind" in
