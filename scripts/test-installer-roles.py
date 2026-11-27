@@ -230,6 +230,25 @@ class RoleInstaller(unittest.TestCase):
         self.assertIn("Nova installation verified", view)
         self.assertEqual([], self.records("privilege"))
 
+    def test_known_host_status_is_separate_from_this_runs_checkboxes(self):
+        python = self.bin / "python3"
+        python.unlink()
+        python.write_text(f"""#!{sys.executable}
+import os, sys
+if sys.argv[1:] == ["-IB", "-"]:
+    print("Waiting for sign-in|Already on")
+else:
+    os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
+""")
+        python.chmod(0o755)
+        view = self.terminal([(CHOOSER, "\n"), (REVIEW, "\n"),
+                              ("Host options [Enter =", "3\n"), (REVIEW, "q\n")], args=["--plain"])
+        self.assertIn("[ ] Capture the host display (KMS)  - Waiting for sign-in", view)
+        self.assertIn("[ ] Start Polaris before sign-in  - Already on", view)
+        self.assertNotIn("Enable KMS capture. Install the signed helper", view)
+        self.assertNotIn("Start Polaris before sign-in. Keep account services", view)
+        self.no_changes()
+
     def test_explicit_host_options_reject_incompatible_invocations(self):
         for flag in ("--enable-kms", "--enable-headless-boot"):
             for args in (("--role", "client"), ("--uninstall",), ("--no-setup",)):

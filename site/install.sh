@@ -2792,8 +2792,7 @@ answer() {
 host_options() {
   kms_choice=$enable_kms
   boot_choice=$enable_headless
-  kms_status=''
-  boot_status=''
+  read_host_option_status
   focus=k
   panel_kind=checkboxes
   say ''

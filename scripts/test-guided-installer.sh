@@ -23,6 +23,7 @@ for tool in gpg rpmkeys python3; do
   }
 done
 python3 -I scripts/test-installer-roles.py
+python3 -I scripts/test-host-option-status.py
 python3 -I scripts/test-ostree-completion.py
 fixture_dir="$(mktemp -d "${TMPDIR:-/tmp}/polaris-installer-fixture.XXXXXX")"
 # The key cases start a gpg-agent under the fixture directory; stop it with it.
