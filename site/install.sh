@@ -2829,7 +2829,6 @@ answer() {
     printf '%s ' "$prompt"
   fi
   panel_previous=0
-  menu_eof="$(printf '\004')" menu_erase="$(printf '\177')" menu_bs="$(printf '\010')" menu_tab="$(printf '\t')"
   selection_drawn=0
   while menu_key; do
     case "$key" in
@@ -3247,6 +3246,8 @@ if [ "$guided" -eq 1 ]; then
   [ -z "$host_reason" ] || [ -z "$nova_reason" ] || die "No supported role. $host_reason $nova_reason"
   if ( : </dev/tty ) 2>/dev/null; then exec 5</dev/tty; else die 'No keyboard terminal. Use --dry-run or --yes with an explicit role.'; fi
   if [ "$selected_role" -eq 0 ] && [ -n "$host_reason" ] && [ -z "$nova_reason" ]; then role=client; fi
+  # Initialize key bytes before a resize can interrupt the menu reader.
+  menu_eof="$(printf '\004')" menu_erase="$(printf '\177')" menu_bs="$(printf '\010')" menu_tab="$flatpak_tab"
   # A resize can reflow scrollback even when the original size is restored.
   trap 'review_size=""; review_rows=0' WINCH
   interactive_review 3>&1
