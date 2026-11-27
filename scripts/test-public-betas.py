@@ -65,7 +65,7 @@ class PublicBetas(unittest.TestCase):
         self.outputs = {}
         self.urls = self.root / "requests"
         (self.bin / "python3").symlink_to(sys.executable)
-        for name in ("sha256sum", "awk", "bsdtar", "vercmp"):
+        for name in ("sha256sum", "awk", "bsdtar", "vercmp", "pacman-conf"):
             (self.bin / name).symlink_to("/bin/false")  # Only their availability may be queried.
         self.gpg = self.bin / "gpg"
         self.gpg.write_text("#!/bin/sh\n"
@@ -302,7 +302,7 @@ sys.exit(response.get("exit", 0))
 
     def test_host_verifiers_before_network_and_an_independent_player(self):
         for manager, tools in (("dnf", ("sha256sum", "awk")), ("rpm-ostree", ("sha256sum", "awk")),
-                               ("pacman", ("sha256sum", "awk", "gpg", "bsdtar", "vercmp"))):
+                               ("pacman", ("sha256sum", "awk", "gpg", "bsdtar", "vercmp", "pacman-conf"))):
             for name in tools:
                 with self.subTest(manager=manager, absent=name):
                     tool = self.bin / name

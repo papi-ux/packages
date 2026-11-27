@@ -1733,7 +1733,7 @@ def polaris_offer():
     arch_package = suffix.endswith(".zst")
     tools = ["sha256sum", "awk"]
     if arch_package:
-        tools.extend(["bsdtar", "vercmp"])
+        tools.extend(["bsdtar", "vercmp", "pacman-conf"])
     require(all(shutil.which(name) for name in tools))
     if arch_package:
         # Read capabilities without opening the desktop user's GnuPG home.
