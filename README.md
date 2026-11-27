@@ -133,6 +133,9 @@ can switch back to Stable before choosing **Apply**.
 
 Polaris installs the signed packages for the selected release. Nova installs
 the signed Beta Flatpak for your account and follows that branch for updates.
+On an rpm-ostree host, run the installer again and choose Stable after it
+catches up. The review shows which Stable version will replace the local
+Beta layer and whether a restart is needed.
 A Beta branch currently serving a stable version does not create a beta offer.
 The installer uses Python 3 and the public release services for this lookup.
 For scripted installs, `--host-channel beta` requests the published host beta

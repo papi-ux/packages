@@ -3721,7 +3721,13 @@ short_review() {
         say "Polaris Stable $sep All users $sep Administrator access for system changes"
       fi
       if [ "$host_channel" = stable ] && [ "$manager" = rpm-ostree ]; then
-        if [ "$ostree_action" = after-reboot ]; then
+        if [ -n "${return_stable_version:-}" ]; then
+          review_note "Switch the local Beta to Stable $return_stable_version. Restart to use it."
+        elif [ "${local_beta_recovery:--}" = external ]; then
+          review_note 'Keep the local Polaris Beta. Its origin could not be verified.'
+        elif [ "${local_beta_recovery:--}" != - ]; then
+          review_note "Keep Polaris Beta $local_beta_recovery until a matching or newer Stable is available."
+        elif [ "$ostree_action" = after-reboot ]; then
           review_note 'Polaris is staged. Restart to use the new deployment.'
         elif [ "$ostree_action" = now ]; then
           review_note 'Use Polaris on the current boot.'
