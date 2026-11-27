@@ -115,9 +115,12 @@ when a restart may be needed. Open **Details and options** with `d` for the
 commands, sources, package IDs, access and manual guides. Use `h` to change
 host setup, `c` to change the Nova branch, `b` for roles and `q` to quit.
 Select **Apply** and press Enter, or use `a`.
+For **Play games from another PC**, the install review highlights **Apply**.
+Opening Details returns the highlight to **Apply** when the plan is ready.
 
 On **Stream games from this PC** or **Do both**, select **Host options**.
 Toggle either choice with Enter or Space, then choose **Done** to review it.
+When the edited summary fits the terminal, it replaces the previous review.
 The checkmarks show what this run will apply. The status alongside an option
 describes the current host setup when the installer can verify it.
 **Back without edits** discards the changes in this menu.

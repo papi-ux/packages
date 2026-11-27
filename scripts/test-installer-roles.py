@@ -205,7 +205,7 @@ class RoleInstaller(unittest.TestCase):
         self.assertIn("[x] Capture the host display (KMS)", view)
         self.assertIn("[x] Start Polaris before sign-in", view)
         self.assertIn("Enter = Apply.", view)
-        self.assertIn("Enable KMS capture. Install the signed helper", view)
+        self.assertIn("Enable KMS capture. Grant this account monitor access with a signed helper.", view)
         self.assertIn("Start Polaris before sign-in. Keep account services", view)
         self.assertIn("Nothing was changed.", view)
         self.no_changes()
@@ -223,7 +223,10 @@ class RoleInstaller(unittest.TestCase):
         self.assertNotRegex(view, footer + r"\n\r\x1b\[\d+A")
         self.assertIn("[x] Capture the host display (KMS)", view)
         self.assertIn("[x] Start Polaris before sign-in", view)
-        self.assertIn("Enable KMS capture. Install the signed helper", view)
+        self.assertIn("Let Polaris capture the monitor connected to this PC. You can enable it later.", view)
+        self.assertIn("Enable KMS capture. Grant this account monitor access with a signed helper.", view)
+        # The first review and its help both fit above the menu at 80x24.
+        self.assertRegex(view, r"(?:\x1b\[A\x1b\[K){10,}\n\x1b\[1;36mStream games from this PC")
         self.assertIn("Start Polaris before sign-in. Keep account services", view)
         self.assertNotIn("Already on", view)
         self.assertIn("Nothing was changed.", view)
@@ -249,7 +252,7 @@ class RoleInstaller(unittest.TestCase):
                               ("Host options [Enter =", "3\n"), (REVIEW, "q\n")], args=["--plain"])
         self.assertIn("[ ] Capture the host display (KMS)  - Waiting for sign-in", view)
         self.assertIn("[ ] Start Polaris before sign-in  - Already on", view)
-        self.assertNotIn("Enable KMS capture. Install the signed helper", view)
+        self.assertNotIn("Enable KMS capture.", view)
         self.assertNotIn("Start Polaris before sign-in. Keep account services", view)
         self.no_changes()
 
@@ -268,6 +271,36 @@ class RoleInstaller(unittest.TestCase):
             ["xdg-open", "https://127.0.0.1:50801/"],
             ["flatpak", "run", "--user", APP + "beta", "--standalone"],
         ])
+
+    def test_player_review_and_details_return_to_apply(self):
+        self.finish_desktop()
+        self.env.update(TERM="xterm-256color", LC_ALL="C.UTF-8")
+        pipe = [INSTALL_SH, "-c", '/bin/cat "$1" | "$2"', "installer", str(SOURCE), INSTALL_SH]
+        down = "\x1b[B"
+        view = self.terminal([(CHOOSER, down + "\n"), ("> Apply", down + "\n"),
+                              ("> Apply", "\n\n")], argv=pipe, size=(80, 24))
+        self.assertEqual(view.count("Host manager:"), 1)
+        self.assertIn("Nova installation verified", view)
+        self.assertNotIn("Nova process: absent", view)
+        self.assertEqual(self.records("launches"), [["flatpak", "run", "--user", APP + "stable", "--standalone"]])
+        self.assertEqual(self.records("privilege"), [])
+
+    def test_player_removal_starts_on_details(self):
+        view = self.terminal([(REVIEW, "\n"), (REVIEW, "q\n")],
+                             args=["--role", "client", "--uninstall", "--plain"])
+        self.assertIn("Enter = Details.", view)
+        self.assertIn("Host manager:", view)
+        self.no_changes()
+
+    def test_host_review_preserves_details_and_wrapped_rows(self):
+        self.env.update(TERM="xterm-256color", LC_ALL="C.UTF-8")
+        for width, open_details in ((64, False), (80, True)):
+            with self.subTest(width=width, open_details=open_details):
+                keys = "\n" + ("d\n" if open_details else "") + "o\n3\nq\n"
+                view = self.terminal([(CHOOSER, keys)], size=(width, 24))
+                self.assertNotRegex(view, r"(?:\x1b\[A\x1b\[K){10,}")
+                self.assertIn("Nothing was changed.", view)
+        self.no_changes()
 
     def test_explicit_host_options_reject_incompatible_invocations(self):
         for flag in ("--enable-kms", "--enable-headless-boot"):

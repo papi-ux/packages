@@ -109,6 +109,8 @@ case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
 esac
 esc="$(printf '\033')"
 cr="$(printf '\r')"
+lf='
+'
 c_dim='' c_bold='' c_ok='' c_bad='' c_warn='' c_off=''
 mark_done='' mark_failed='' mark_skipped='' spinner='' bar='|' sep='-' arrow='->'
 if [ "$fancy" -eq 1 ]; then
@@ -1553,7 +1555,7 @@ POLARIS_OPTION_STATUS
 
 host_options_summary() {
   if [ "$enable_kms" -eq 1 ]; then
-    say '  Enable KMS capture. Install the signed helper and grant this account display access.'
+    say '  Enable KMS capture. Grant this account monitor access with a signed helper.'
   fi
   if [ "$enable_headless" -eq 1 ]; then
     say '  Start Polaris before sign-in. Keep account services running after sign-out.'
@@ -1612,7 +1614,7 @@ check_nova_remote() {
     [ "$dry_run" -eq 0 ] || { note 'Apply will verify the local Nova keyring before any Flatpak transaction.'; return 0; }
     make_nova_tmp
     (umask 077; mkdir -p "$nova_tmp/gnupg")
-    keys="$(gpg --no-options --homedir "$nova_tmp/gnupg" --no-autostart --batch --with-colons --show-keys "$ring")" ||
+    keys="$(gpg --no-options --homedir "$nova_tmp/gnupg" --no-autostart --batch --quiet --with-colons --show-keys "$ring")" ||
       die 'Could not read the local Nova signing keyring.'
     primary="$(printf '%s\n' "$keys" | awk -F: '
       $1=="pub" {n++; primary=1; next} $1=="sub" {primary=0}
@@ -2468,8 +2470,10 @@ nova_process_state() {
   if apps_running="$(flatpak ps --columns=application 2>/dev/null)"; then
     if printf '%s\n' "$apps_running" | grep -Fxq "$NOVA_APP"; then
       say 'Nova process: running (Flatpak app ID observed; branch and window unknown).'
-    else
+    elif [ "$guided" -eq 0 ]; then
       say 'Nova process: absent from the Flatpak process list.'
+    else
+      log_line 'Nova process: absent from the Flatpak process list.'
     fi
   else
     say 'Nova process: unknown.'
@@ -2621,7 +2625,7 @@ short_review() {
       if [ -n "$nova_before" ]; then say '  Check for updates to the installed player.'
       else say '  Install the signed player. A second branch can change the desktop default.'; fi
       [ "$runtime_present" -eq 1 ] || say '  Add the KDE runtime from Flathub. Add missing user sources as needed.'
-      say '  Uses display, GPU, controllers, audio and network. Can access local gaming files.'
+      say '  Uses display, GPU, controllers, audio, network and local gaming files.'
     fi
   fi
 }
@@ -2631,15 +2635,26 @@ settle_review_heading() {
   printf '%s%s%s\n' "$c_bold" "$review_title" "$c_off"
 }
 
+# Only count single terminal rows. Counting bytes is conservative for wide glyphs.
+fitting_text_rows() {
+  if [ -z "$1" ]; then printf '0\n'; return; fi
+  printf '%s\n' "$2" | LC_ALL=C awk -v width="${1#* }" '
+    length >= width || /[[:cntrl:]]/ { wrapped=1 }
+    END { print wrapped ? 0 : NR }'
+}
+
 review_commands() (
   dry_run=1
   review_only=1
   run_selection || exit "$?"
-  # stdout is the command snapshot retained for Details and the Apply check.
-  # fd 3 is the guided terminal. Nothing draws over an error or a password.
   if [ "${1:-}" = preview ]; then
+    summary="$(short_review)" || exit "$?"
     settle_review_heading >&3
-    short_review >&3
+    printf '%s\n' "$summary" >&3
+    # The final record is the height of the displayed review. The caller keeps
+    # the preceding command output for Details and the pre-Apply comparison.
+    printf '\n'
+    fitting_text_rows "$review_size" "$lf$review_title$lf$summary"
   fi
 )
 
@@ -2699,10 +2714,14 @@ panel_shortcut() {
 
 # Retire just these controls before the next step. Previous results stay in
 # scrollback and only the current menu shows a highlighted row.
-close_panel() {
-  panel_clear="$cr${esc}[$#A"
-  for panel_item do panel_clear="$panel_clear${esc}[K${esc}[B"; done
-  printf '%s%s[K%s[%dA' "$panel_clear" "$esc" "$esc" "$#"
+clear_panel_rows() {
+  panel_clear="$cr${esc}[K"
+  rows_left=$1
+  while [ "$rows_left" -gt 0 ]; do
+    panel_clear="$panel_clear${esc}[A${esc}[K"
+    rows_left=$((rows_left - 1))
+  done
+  printf '%s' "$panel_clear"
 }
 
 # Same choices and return value as answer. The plain prompt also works when
@@ -2722,9 +2741,8 @@ answer() {
   prompt=$1
   initial=$2
   shift 2
-  lf='
-'
   panel_active=0
+  closed_panel_size=''
   choice=''
   choice_tty="$(stty -g <&5 2>/dev/null)" || choice_tty=''
   if [ -z "$choice_tty" ] || ! command -v dd >/dev/null 2>&1 ||
@@ -2761,7 +2779,7 @@ answer() {
         [ "${panel_last_size:-}" = "$panel_size" ]; then
       paint_panel "$panel_previous" "$@"
     else
-      [ "$panel_previous" -eq 0 ] || printf '\n'
+      if [ "$panel_previous" -ne 0 ]; then review_rows=0; printf '\n'; fi
       paint_panel 0 "$@"
     fi
     panel_last_size=$panel_size
@@ -2809,12 +2827,13 @@ answer() {
         if [ "$panel_active" -eq 1 ]; then
           if panel_fits "$@"; then
             if [ "$panel_size" = "$panel_last_size" ]; then paint_panel "$#" "$@"
-            else printf '\n'; paint_panel 0 "$@"; fi
+            else review_rows=0; printf '\n'; paint_panel 0 "$@"; fi
             panel_last_size=$panel_size
             break
           fi
           # Rows may have reflowed. Leave the old frame in scrollback.
           panel_active=0
+          review_rows=0
           printf '\n%s ' "$prompt"
         fi
         if [ "$selection_drawn" -eq 1 ]; then printf '\r%s[K' "$esc"
@@ -2833,11 +2852,24 @@ answer() {
     case "$choice" in 1|2|k|K|s|S) panel_previous=$#; return 0 ;; esac
   fi
   if [ "$panel_active" -eq 1 ] && panel_fits "$@" && [ "$panel_last_size" = "$panel_size" ]; then
-    close_panel "$@"
+    clear_panel_rows "$#"
+    closed_panel_size=$panel_size
   else
     printf '\n'
   fi
   [ -n "$choice" ]
+}
+
+host_options_help() {
+  say ''
+  say 'Host options'
+  say 'Check the options to apply on this run. Unchecked items keep their settings.'
+  say 'Let Polaris capture the monitor connected to this PC. You can enable it later.'
+  say 'Starting before sign-in keeps account services running after sign-out.'
+  [ "$run_setup" -eq 1 ] || say 'Selecting either option also includes host input setup.'
+  if [ "$manager" = rpm-ostree ]; then
+    say 'On image-based hosts, KMS needs a newer host package than Polaris 1.5.0.'
+  fi
 }
 
 host_options() {
@@ -2846,15 +2878,10 @@ host_options() {
   read_host_option_status
   focus=k
   panel_kind=checkboxes
-  say ''
-  say 'Host options'
-  say 'Check the options to apply on this run. Unchecked items keep their settings.'
-  say 'KMS installs a signed helper and grants this account direct display capture.'
-  say 'Starting before sign-in keeps account services running after sign-out.'
-  [ "$run_setup" -eq 1 ] || say 'Selecting either option also includes host input setup.'
-  if [ "$manager" = rpm-ostree ]; then
-    say 'On image-based hosts, KMS needs a newer host package than the original Polaris 1.5.0.'
-  fi
+  help_text="$(host_options_help)"
+  printf '%s\n' "$help_text"
+  help_rows="$(fitting_text_rows "$review_size" "$help_text")"
+  if [ "$closed_panel_size" != "$review_size" ] || [ "$help_rows" -eq 0 ]; then review_rows=0; fi
   while :; do
     kms_mark=' '; boot_mark=' '
     [ "$kms_choice" -eq 0 ] || kms_mark=x
@@ -2863,12 +2890,16 @@ host_options() {
     boot_label="[$boot_mark] Start Polaris before sign-in${boot_status:+  $sep $boot_status}"
     set -- "k|$kms_label" "s|$boot_label" 'd|Done' 'b|Back without edits' 'q|Quit'
     if ! panel_fits "$@"; then
+      review_rows=0
       [ "$panel_previous" -eq 0 ] || printf '\n'
       panel_previous=0
       say "  1  $kms_label"
       say "  2  $boot_label"
       say '  3  Done'
       say 'Up/Down to choose. Enter or Space toggles an option. Done returns to review.'
+    elif [ "$panel_size" != "$review_size" ] || [ $((review_rows + help_rows + $# + 1)) -gt "$panel_height" ]; then
+      # Some of the old review may have scrolled off or reflowed.
+      review_rows=0
     fi
     case "$focus" in k) focus_label='KMS capture' ;; s) focus_label='startup before sign-in' ;; d) focus_label=Done ;; esac
     action_answer "Host options [Enter = $focus_label, 1/2/3, b = back, q = quit]:" "$focus" "$@" || cancel
@@ -2882,6 +2913,9 @@ host_options() {
       q|Q|quit) cancel ;;
     esac
   done
+  if [ "$review_rows" -gt 0 ] && [ "$closed_panel_size" = "$review_size" ]; then
+    clear_panel_rows $((review_rows + help_rows))
+  fi
   panel_kind=actions
 }
 
@@ -2930,7 +2964,7 @@ choose_role() {
     fi
     case "$role" in host) initial_role=1 ;; client) initial_role=2 ;; both) initial_role=3 ;; esac
     set -- "1| 1  $host_label${host_reason:+ (unavailable)}" "2| 2  $play_label${nova_reason:+ (unavailable)}" \
-      "3| 3  $both_label${why:+ (unavailable)}" 'q|Quit'
+      "3| 3  $both_label${why:+ (unavailable)}" 'q| q  Quit'
     if [ "$utf8" -eq 1 ] && panel_fits "$@"; then
       [ -z "$host_reason" ] || note "$host_reason"
       [ -z "$nova_reason" ] || note "$nova_reason"
@@ -2966,6 +3000,9 @@ interactive_review() {
   if [ "$selected_role" -eq 0 ]; then choose_role; fi
   while :; do
     reviewed_ostree_state=''
+    review_rows=0
+    review_size=''
+    if panel_fits; then review_size=$panel_size; fi
     why="$(role_reason)"
     if [ -n "$why" ]; then say "$why"; choose_role; continue; fi
     case "$role" in host) review_title="$host_action" ;; client) review_title="$play_action" ;; both) review_title="$both_action" ;; esac
@@ -2978,7 +3015,10 @@ interactive_review() {
       printf '%s%s%s' "${esc}[1;36m" "$review_title" "$c_off"
     fi
     valid=1
-    if ! plan="$(review_commands preview 2>&1)"; then
+    if plan="$(review_commands preview 2>&1)"; then
+      review_rows=${plan##*"$lf"}
+      plan="$(printf '%s' "${plan%"$lf"*}")"
+    else
       valid=0
       settle_review_heading
       printf '%s\n' "$plan"
@@ -2988,6 +3028,7 @@ interactive_review() {
     details_open=0
     options='d = Details and options, b = back, q = quit'
     default_focus=d
+    if [ "$valid" -eq 1 ] && [ "$operation" = install ] && [ "$role" = client ]; then default_focus=a; fi
     if [ "$operation" = install ] && has_host && [ -z "$host_options_reason" ]; then
       if [ "$valid" -eq 1 ]; then
         set -- 'o|Host options' "$@"
@@ -3015,6 +3056,7 @@ interactive_review() {
           say 'The plan changed. Review it again before applying.'
           break ;;
         d|D|details)
+          review_rows=0
           system_details
           plan_summary
           printf '%s\n' "$plan"
@@ -3163,7 +3205,10 @@ if [ "$guided" -eq 1 ]; then
   [ -z "$host_reason" ] || [ -z "$nova_reason" ] || die "No supported role. $host_reason $nova_reason"
   if ( : </dev/tty ) 2>/dev/null; then exec 5</dev/tty; else die 'No keyboard terminal. Use --dry-run or --yes with an explicit role.'; fi
   if [ "$selected_role" -eq 0 ] && [ -n "$host_reason" ] && [ -z "$nova_reason" ]; then role=client; fi
+  # A resize can reflow scrollback even when the original size is restored.
+  trap 'review_size=""' WINCH
   interactive_review 3>&1
+  trap - WINCH
   exec 5<&-
 else
   why="$(role_reason)"
