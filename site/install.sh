@@ -2378,10 +2378,13 @@ answer() {
       if [ "$cursor" -eq "$position" ]; then
         active=${item%%|*}
         typed=''
-        if [ "$selection_drawn" -eq 1 ] && [ "$live" -eq 1 ]; then printf '\r%s[K' "$esc"
+        if [ "$selection_drawn" -eq 1 ]; then printf '\r%s[K' "$esc"
         else printf '\n'; fi
-        printf '  > %s ' "${item#*|}"
-        selection_drawn=1
+        label=${item#*|}
+        printf '  > %s ' "$label"
+        # A wrapped hint spans multiple terminal rows and cannot be erased as one line.
+        selection_drawn=0
+        if [ "$live" -eq 1 ] && [ $((${#label} + 5)) -lt "$(term_columns)" ]; then selection_drawn=1; fi
         break
       fi
     done
@@ -2414,7 +2417,8 @@ host_options() {
     say 'Up/Down to choose. Enter or Space toggles an option. Done returns to review.'
     case "$focus" in k) focus_label='KMS capture' ;; s) focus_label='startup before sign-in' ;; d) focus_label=Done ;; esac
     answer "Host options [Enter = $focus_label, 1/2/3, b = back, q = quit]:" "$focus" \
-      'k|KMS capture' 's|Startup before sign-in' 'd|Done' 'b|Back without edits' 'q|Quit' || cancel
+      "k|[$kms_mark] Capture the host display (KMS)" "s|[$boot_mark] Start Polaris before sign-in" \
+      'd|Done' 'b|Back without edits' 'q|Quit' || cancel
     case "$choice" in
       1|k|K) kms_choice=$((1 - kms_choice)); focus=k ;;
       2|s|S) boot_choice=$((1 - boot_choice)); focus=s ;;
@@ -2516,7 +2520,8 @@ interactive_review() {
       printf '%s\n' "$plan"
       say 'Resolve the issue above or choose another role.'
     fi
-    set -- 'd|Details and options' 'b|Back to roles' 'q|Quit'
+    set -- 'd|Details and options' 'b|Back to roles'
+    details_open=0
     options='d = Details and options, b = back, q = quit'
     default_focus=d
     if [ "$operation" = install ] && has_host && [ -z "$host_options_reason" ]; then
@@ -2535,7 +2540,7 @@ interactive_review() {
     case "$review_focus" in o) enter_label='Host options' ;; a) enter_label=Apply ;; *) enter_label=Details ;; esac
     say "Up/Down to select. Enter = $enter_label."
     while :; do
-      answer "Review [$options]:" "$review_focus" "$@" || cancel
+      answer "Review [$options]:" "$review_focus" "$@" 'q|Quit' || cancel
       case "$choice" in
         a|A|apply|Apply)
           [ "$valid" -eq 1 ] || continue
@@ -2549,8 +2554,15 @@ interactive_review() {
           system_details
           plan_summary
           printf '%s\n' "$plan"
-          if [ "$operation" = install ] && has_host; then say 'h = edit host setup'; fi
-          if has_client; then say "c = edit Nova channel (currently $channel)"; fi ;;
+          if [ "$operation" = install ] && has_host; then
+            say 'h = edit host setup'
+            [ "$details_open" -eq 1 ] || set -- "$@" 'h|Change host input setup'
+          fi
+          if has_client; then
+            say "c = edit Nova channel (currently $channel)"
+            [ "$details_open" -eq 1 ] || set -- "$@" 'c|Change Nova channel'
+          fi
+          details_open=1 ;;
         o|O) if [ "$operation" = install ] && has_host && [ -z "$host_options_reason" ]; then host_options; break; fi ;;
         b|B|back) review_focus=''; choose_role; break ;;
         h|H) if [ "$operation" = install ] && has_host; then
