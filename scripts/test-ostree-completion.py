@@ -2,6 +2,7 @@
 import builtins
 import contextlib
 import errno
+import fcntl
 import hashlib
 import io
 import json
@@ -276,6 +277,10 @@ class DesktopSetup(unittest.TestCase):
         self.fixed_userdb = False
         self.invoke("after-reboot", A, options=("1", "1"))
         original = self.job.read_bytes()
+        with (self.helper.parent / "finish.lock").open("r") as other_installer:
+            fcntl.flock(other_installer, fcntl.LOCK_EX)
+            self.assertEqual(self.invoke("review-kms"), "")
+            self.assertEqual(self.job.read_bytes(), original)
         token = self.invoke("review-kms").split()[0]
         self.assertEqual(self.job.read_bytes(), original)
         self.invoke("after-reboot", A, options=("1", "1"))

@@ -2070,7 +2070,8 @@ def review_request():
             kind = "ready"
         # A second Apply may replace even a byte-identical request. Bind the
         # confirmation to the exact entry and helper that the player reviewed.
-        token = hashlib.sha256(str((kind, boot["checksum"], boot.get("live-replaced"))).encode())
+        binding = (deployment, plan, kind, boot["checksum"], boot.get("live-replaced"))
+        token = hashlib.sha256(json.dumps(binding, sort_keys=True).encode())
         for path in (entry, program):
             info = path.stat()
             token.update(str((path, info.st_dev, info.st_ino, info.st_ctime_ns)).encode())
@@ -2080,17 +2081,31 @@ def review_request():
 
 def control_kms_request():
     global desktop, helper
-    if mode == "review-kms":
+    # The shipped menu creates this lock before arming a job. Take a stable
+    # snapshot without creating files or blocking the menu on another prompt.
+    reviewing = mode == "review-kms"
+    try:
+        lock = (user_state / "finish.lock").open("r")
+    except FileNotFoundError:
+        if reviewing:
+            return
+        raise RuntimeError("The saved KMS request changed. Review it again.")
+    with lock:
+        if reviewing:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return
+        else:
+            fcntl.flock(lock, fcntl.LOCK_EX)
         request = review_request()
-        if request:
-            kind = "ready-both" if request[5] == "ready" and request[4]["headless"] else request[5]
-            print(request[0], request[3][:12], kind)
-        return
-    # The original installer creates this lock before arming a job. Reviewing
-    # a fresh account or cancelling an already-finished job creates no files.
-    with (user_state / "finish.lock").open("r") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        request = review_request()
+        if reviewing:
+            if request:
+                token, _, _, deployment, plan, kind = request
+                if kind == "ready" and plan["headless"]:
+                    kind = "ready-both"
+                print(token, deployment[:12], kind)
+            return
         if not request or request[0] != target:
             raise RuntimeError("The saved KMS request changed. Review it again.")
         _, entry, program, deployment, plan, kind = request
