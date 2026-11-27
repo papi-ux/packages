@@ -1812,7 +1812,7 @@ recheck_selected_betas() {
     if [ -z "$offer" ] || [ "$offer" != "$host_beta_offer" ]; then
       host_beta_offer=$offer
       host_channel=stable
-      say 'The Polaris Beta changed or is no longer available. Review your choice again.'
+      say 'The selected Polaris Beta could not be verified. Review the available choices again.'
       beta_changed=1
     fi
   fi
@@ -1821,7 +1821,7 @@ recheck_selected_betas() {
     if [ "$offer" != "$nova_beta_offer" ]; then
       nova_beta_offer=$offer
       channel=stable
-      say 'The Nova Beta changed or is no longer available. Review your choice again.'
+      say 'The selected Nova Beta could not be verified. Review the available choices again.'
       beta_changed=1
     fi
   fi
@@ -3987,7 +3987,7 @@ interactive_review() {
     fi
     if [ "$valid" -eq 1 ]; then set -- 'a|Apply' "$@"
     else review_focus=''; fi
-    if [ "$review_focus" != a ]; then review_focus=$default_focus; fi
+    case "$review_focus" in a|d) ;; *) review_focus=$default_focus ;; esac
     case "$review_focus" in o) enter_label='Host options' ;; a) enter_label=Apply ;; *) enter_label='View details' ;; esac
     while :; do
       panel_kind=review
@@ -3996,7 +3996,7 @@ interactive_review() {
       case "$choice" in
         a|A|apply|Apply)
           [ "$valid" -eq 1 ] || continue
-          if ! recheck_selected_betas; then review_focus=''; break; fi
+          if ! recheck_selected_betas; then review_focus=d; break; fi
           if [ "$operation" = install ] && has_host && [ "$manager" = rpm-ostree ]; then
             reviewed_ostree_state="$(read_ostree_target && printf '%s\n' "$ostree_state")" || break
           fi
@@ -4019,7 +4019,13 @@ interactive_review() {
             say "c = change the Nova branch to remove (currently $channel)"
             [ "$details_open" -eq 1 ] || set -- "$@" 'c|Change Nova branch to remove'
           fi
-          details_open=1 ;;
+          details_open=1
+          if [ "$review_focus" = d ]; then
+            case "$default_focus" in
+              a) review_focus=a; enter_label=Apply ;;
+              o) review_focus=o; enter_label='Host options' ;;
+            esac
+          fi ;;
         o|O) if [ "$operation" = install ] && has_host && [ -z "$host_options_reason" ]; then host_options; break; fi ;;
         f|F)
           [ -n "$reviewed_kms" ] || continue

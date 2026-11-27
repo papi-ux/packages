@@ -316,8 +316,17 @@ class RoleInstaller(unittest.TestCase):
             self.change(public_documents=public_beta_documents())
         view = self.terminal([(REVIEW, "c\n"), (REVIEW, "a\n", withdraw), (REVIEW, "q\n")],
                              args=["--role", "both"])
-        self.assertIn("The Nova Beta changed or is no longer available.", view)
-        self.assertNotIn("Use Nova Beta", view.split("The Nova Beta changed")[-1])
+        self.assertIn("The selected Nova Beta could not be verified.", view)
+        self.assertNotIn("Use Nova Beta", view.split("The selected Nova Beta could not")[-1])
+        self.no_changes()
+
+    def test_enter_after_losing_player_beta_opens_details(self):
+        self.change(public_documents=public_beta_documents(nova="v1.6.0-beta.3"))
+        def withdraw():
+            self.change(public_documents=public_beta_documents())
+        view = self.terminal([(REVIEW, "c\n"), (REVIEW, "a\n", withdraw), (REVIEW, "\n"),
+                              ("Manual player:", "q\n")], args=["--role", "client"])
+        self.assertIn("The selected Nova Beta could not be verified.", view)
         self.no_changes()
 
     def test_changed_host_asset_stops_before_both_apply(self):
@@ -330,8 +339,8 @@ class RoleInstaller(unittest.TestCase):
             self.change(public_documents=documents)
         view = self.terminal([(REVIEW, "p\n"), (REVIEW, "a\n", replace), (REVIEW, "q\n")],
                              args=["--role", "both"])
-        self.assertIn("The Polaris Beta changed or is no longer available.", view)
-        self.assertIn("Use Polaris Beta " + tag, view.split("The Polaris Beta changed")[-1])
+        self.assertIn("The selected Polaris Beta could not be verified.", view)
+        self.assertIn("Use Polaris Beta " + tag, view.split("The selected Polaris Beta could not")[-1])
         self.no_changes()
 
     def test_downloaded_nova_beta_must_match_before_deployment(self):
