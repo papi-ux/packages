@@ -1778,16 +1778,30 @@ read_beta_offers() {
   if ! has_host; then host_channel=stable; fi
   if ! has_client; then channel=stable; fi
   [ "$operation" = install ] || return 0
-  if has_host && [ -z "$host_reason" ] && [ "$host_beta_read" -eq 0 ]; then
+  # The two release services are independent. On Both, a slow or offline
+  # service should cost at most one lookup timeout before the review opens.
+  if [ "$role:$host_beta_read:$nova_beta_read" = both:0:0 ]; then
+    offers="$(
+      printf 'polaris:%s\n' "$(published_host_beta)" &
+      printf 'nova:%s\n' "$(published_nova_beta)"
+      wait
+    )"
+    while IFS= read -r offer; do
+      case "$offer" in polaris:*) host_beta_offer=${offer#*:} ;; nova:*) nova_beta_offer=${offer#*:} ;; esac
+    done <<BETA_OFFERS
+$offers
+BETA_OFFERS
+    host_beta_read=1
+    nova_beta_read=1
+  elif has_host && [ "$host_beta_read" -eq 0 ]; then
     host_beta_read=1
     host_beta_offer="$(published_host_beta)" || host_beta_offer=''
-    if [ "$host_channel" = beta ] && [ -z "$host_beta_offer" ]; then
-      die 'No public Polaris Beta is available for this PC. Run again with Stable.'
-    fi
-  fi
-  if has_client && [ -z "$nova_reason" ] && [ "$nova_beta_read" -eq 0 ]; then
+  elif has_client && [ "$nova_beta_read" -eq 0 ]; then
     nova_beta_read=1
     nova_beta_offer="$(published_nova_beta)" || nova_beta_offer=''
+  fi
+  if [ "$host_channel" = beta ] && [ -z "$host_beta_offer" ]; then
+    die 'No public Polaris Beta is available for this PC. Run again with Stable.'
   fi
 }
 
@@ -3904,7 +3918,6 @@ interactive_review() {
     if panel_fits; then review_size=$panel_size; fi
     why="$(role_reason)"
     if [ -n "$why" ]; then say "$why"; choose_role; continue; fi
-    read_beta_offers
     case "$role" in host) review_title="$host_action" ;; client) review_title="$play_action" ;; both) review_title="$both_action" ;; esac
     review_width="$(term_columns)"
     say ''
@@ -3915,6 +3928,7 @@ interactive_review() {
       highlight=1
       printf '%s%s%s' "${esc}[1;36m" "$review_title" "$c_off"
     fi
+    read_beta_offers
     valid=1
     if plan="$(review_commands preview 2>&1)"; then
       review_rows=${plan##*"$lf"}
