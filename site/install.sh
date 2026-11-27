@@ -1602,6 +1602,7 @@ published_beta() {
   python3 -I -B - "$1" "${2:-}" "$BASE_URL" "$NOVA_FEED" "$NOVA_APP" 2>/dev/null <<'PY' || :
 import json
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -1712,10 +1713,20 @@ def public_release(stable_tag):
 
 
 def polaris_offer():
+    arch_package = suffix.endswith(".zst")
+    tools = ["sha256sum", "awk"]
+    if arch_package:
+        tools.extend(["bsdtar", "vercmp"])
+    require(all(shutil.which(name) for name in tools))
+    if arch_package:
+        # Read capabilities without opening the desktop user's GnuPG home.
+        options = subprocess.run(["gpg", "--no-options", "--homedir", "/dev/null", "--dump-options"],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, timeout=1)
+        require(options.returncode == 0 and b"--assert-signer" in options.stdout.splitlines())
     release = public_release(line(host_repo + "/PUBLISHED_TAG"))
     tag = release["tag_name"]
     packages = ["Polaris-" + suffix, "Polaris-kms-" + suffix]
-    names = packages + ([name + ".sig" for name in packages] if suffix.endswith(".zst") else [])
+    names = packages + ([name + ".sig" for name in packages] if arch_package else [])
     require(isinstance(release["assets"], list))
     hashes = []
     for name in names:
@@ -1752,7 +1763,7 @@ signal.signal(signal.SIGALRM, timed_out)
 signal.alarm(4)
 try:
     print(polaris_offer() if product == "polaris" else nova_offer())
-except (ValueError, TypeError, KeyError, AttributeError, OSError, RecursionError):
+except (ValueError, TypeError, KeyError, AttributeError, OSError, RecursionError, subprocess.TimeoutExpired):
     pass
 PY
 }

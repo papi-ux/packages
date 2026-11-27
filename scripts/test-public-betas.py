@@ -65,6 +65,13 @@ class PublicBetas(unittest.TestCase):
         self.outputs = {}
         self.urls = self.root / "requests"
         (self.bin / "python3").symlink_to(sys.executable)
+        for name in ("sha256sum", "awk", "bsdtar", "vercmp"):
+            (self.bin / name).symlink_to("/bin/false")  # Only their availability may be queried.
+        self.gpg = self.bin / "gpg"
+        self.gpg.write_text("#!/bin/sh\n"
+                            '[ "$*" = "--no-options --homedir /dev/null --dump-options" ] || exit 1\n'
+                            "echo --assert-signer\n")
+        self.gpg.chmod(0o755)
         self.curl = self.bin / "curl"
         self.curl.write_text("#!" + sys.executable + "\n" + r"""
 import json, os, sys, time
@@ -292,6 +299,20 @@ sys.exit(response.get("exit", 0))
         (self.bin / "python3").unlink()
         self.probe(HOST)
         self.probe(PLAYER)
+
+    def test_host_verifiers_before_network_and_an_independent_player(self):
+        for manager, tools in (("dnf", ("sha256sum", "awk")), ("rpm-ostree", ("sha256sum", "awk")),
+                               ("pacman", ("sha256sum", "awk", "gpg", "bsdtar", "vercmp"))):
+            for name in tools:
+                with self.subTest(manager=manager, absent=name):
+                    tool = self.bin / name
+                    saved = tool.rename(self.root / name)
+                    self.assertEqual(self.probe(HOST, manager=manager), [])
+                    self.probe(PLAYER, BETA + "|" + "e" * 64)
+                    saved.rename(tool)
+        for output, status in (("--assert-signer-extra", 0), ("--assert-signer", 1)):
+            self.gpg.write_text("#!/bin/sh\necho " + output + "\nexit " + str(status) + "\n")
+            self.assertEqual(self.probe(HOST, manager="pacman"), [])
 
 
 if __name__ == "__main__":
