@@ -29,6 +29,12 @@ role=host
 selected_role=0
 channel=stable
 selected_channel=0
+host_channel=stable
+selected_host_channel=0
+host_beta_offer=''
+nova_beta_offer=''
+host_beta_read=0
+nova_beta_read=0
 operation=install
 unattended=0
 plain=0
@@ -61,6 +67,9 @@ while [ "$#" -gt 0 ]; do
     --channel)
       case "${2:-}" in stable|beta) channel="$2"; selected_channel=1; shift ;;
         *) echo 'Use --channel stable or beta.' >&2; exit 2 ;; esac ;;
+    --host-channel)
+      case "${2:-}" in stable|beta) host_channel="$2"; selected_host_channel=1; shift ;;
+        *) echo 'Use --host-channel stable or beta.' >&2; exit 2 ;; esac ;;
     --uninstall) operation=uninstall ;;
     --yes|--non-interactive) unattended=1 ;;
     --plain|--no-color) plain=1 ;;
@@ -72,6 +81,7 @@ while [ "$#" -gt 0 ]; do
     -h|--help)
       say 'curl -fsSL https://repo.papi-ux.com/install.sh | sh'
       say 'Add options with sh -s -- --role host|client|both'
+      say '  --host-channel stable|beta  Polaris release for this PC (default stable)'
       say '  --channel stable|beta    Nova signed Flatpak branch (default stable)'
       say '  --uninstall              remove only the selected products; keep user data'
       say '  --yes, --non-interactive apply without keyboard input (default role: host)'
@@ -87,6 +97,10 @@ while [ "$#" -gt 0 ]; do
 done
 
 host_options_selected() { [ "$enable_kms" -eq 1 ] || [ "$enable_headless" -eq 1 ]; }
+if [ "$selected_host_channel" -eq 1 ]; then
+  [ "$role" != client ] && [ "$operation" = install ] ||
+    die '--host-channel requires a host or combined installation.'
+fi
 if host_options_selected; then
   [ "$role" != client ] && [ "$operation" = install ] ||
     die 'Host options require a host or combined installation.'
@@ -1378,6 +1392,48 @@ verified_ready() {
 has_host() { [ "$role" = host ] || [ "$role" = both ]; }
 has_client() { [ "$role" = client ] || [ "$role" = both ]; }
 
+# Keep a reviewed offer while moving around the menu. Apply checks each selected
+# release again before either product may change the machine.
+read_beta_offers() {
+  if ! has_host; then host_channel=stable; fi
+  if ! has_client; then channel=stable; fi
+  [ "$operation" = install ] || return 0
+  if has_host && [ -z "$host_reason" ] && [ "$host_beta_read" -eq 0 ]; then
+    host_beta_read=1
+    host_beta_offer="$(published_host_beta)" || host_beta_offer=''
+    if [ "$host_channel" = beta ] && [ -z "$host_beta_offer" ]; then
+      die 'No public Polaris Beta is available for this PC. Run again with Stable.'
+    fi
+  fi
+  if has_client && [ -z "$nova_reason" ] && [ "$nova_beta_read" -eq 0 ]; then
+    nova_beta_read=1
+    nova_beta_offer="$(published_nova_beta)" || nova_beta_offer=''
+  fi
+}
+
+recheck_selected_betas() {
+  beta_changed=0
+  if has_host && [ "$host_channel" = beta ]; then
+    offer="$(published_host_beta)" || offer=''
+    if [ -z "$offer" ] || [ "$offer" != "$host_beta_offer" ]; then
+      host_beta_offer=$offer
+      host_channel=stable
+      say 'The Polaris Beta changed or is no longer available. Review your choice again.'
+      beta_changed=1
+    fi
+  fi
+  if has_client && [ "$channel" = beta ] && [ -n "$nova_beta_offer" ]; then
+    offer="$(published_nova_beta)" || offer=''
+    if [ "$offer" != "$nova_beta_offer" ]; then
+      nova_beta_offer=$offer
+      channel=stable
+      say 'The Nova Beta changed or is no longer available. Review your choice again.'
+      beta_changed=1
+    fi
+  fi
+  [ "$beta_changed" -eq 0 ]
+}
+
 host_options_reason=''
 if [ -z "$SUDO" ]; then
   if [ -z "${SUDO_USER:-}" ] || ! desktop_uid="$(id -u -- "$SUDO_USER" 2>/dev/null)" || [ "$desktop_uid" -eq 0 ]; then
@@ -1695,6 +1751,10 @@ valid_commit() {
 
 manage_nova() {
   nova_inventory
+  nova_commit=''
+  if [ "$operation" = install ] && [ "$channel" = beta ] && [ -n "$nova_beta_offer" ]; then
+    nova_commit=${nova_beta_offer#*|}
+  fi
   step_title='Nova'
   [ "$review_only" -eq 0 ] || say "Nova $channel in this user installation: ${nova_before:-absent}."
   if [ "$operation" = uninstall ]; then
@@ -1741,7 +1801,22 @@ manage_nova() {
   if [ "$runtime_present" -eq 0 ]; then
     run flatpak install --user --noninteractive flathub "$NOVA_RUNTIME"
   fi
-  if [ -z "$nova_before" ]; then
+  if [ -n "$nova_commit" ]; then
+    note "Require signed Nova ${nova_beta_offer%%|*} at $nova_commit."
+    if [ -n "$nova_before" ]; then
+      run flatpak update --user --noninteractive --no-deps --no-related "--commit=$nova_commit" "$nova_ref"
+    else
+      # Flatpak supports --commit on update only. Pull the signed branch,
+      # check its local OSTree ref, then deploy without fetching a new head.
+      run flatpak install --user --noninteractive --no-deps --no-related --no-deploy nova "$nova_ref"
+      if [ "$dry_run" -eq 0 ]; then
+        IFS= read -r pulled < "$user_flatpak/repo/refs/remotes/nova/$nova_ref" &&
+          [ "$pulled" = "$nova_commit" ] ||
+          die 'The downloaded Nova Beta differs from the review. Run the installer again.'
+      fi
+      run flatpak install --user --noninteractive --no-deps --no-related --no-pull nova "$nova_ref"
+    fi
+  elif [ -z "$nova_before" ]; then
     run flatpak install --user --noninteractive --no-deps --no-related nova "$nova_ref"
   else
     run flatpak update --user --noninteractive --no-deps --no-related "$nova_ref"
@@ -1749,6 +1824,7 @@ manage_nova() {
   [ "$dry_run" -eq 0 ] || return 0
   after="$(flatpak info --user --show-commit "$nova_ref")" || die 'Flatpak returned but Nova could not be verified.'
   valid_commit "$after" || die 'Flatpak returned an invalid Nova commit.'
+  [ -z "$nova_commit" ] || [ "$after" = "$nova_commit" ] || die 'The installed Nova Beta differs from the reviewed commit.'
   read_remotes
   check_nova_remote
   remote_row flathub "$flathub_url"
@@ -2885,8 +2961,10 @@ plan_summary() {
       [ "$manager" != pacman ] || say 'The Arch package removal hook also removes its Spaces security setup when present.'
       [ "$ostree" -eq 0 ] || say 'A layered package removal takes effect after reboot.'
     else
+      host_source=$BASE_URL
+      if [ "$host_channel" = beta ]; then host_source="public Polaris Beta ${host_beta_offer%%|*}"; fi
       if [ "$manager" = rpm-ostree ]; then
-        say "System packages (administrator): layer Polaris from $BASE_URL if needed."
+        say "System packages (administrator): layer Polaris from $host_source if needed."
         say 'A fresh install applies additions live. Existing pending changes and replacements wait for a restart.'
         if [ "$run_setup" -eq 1 ]; then
           say 'Set up host input, start the Polaris desktop service and check https://localhost:47990/.'
@@ -2895,7 +2973,7 @@ plan_summary() {
           say 'Package only. Host setup and desktop startup are skipped.'
         fi
       else
-        say "System packages (administrator): polaris from $BASE_URL. Keep polaris-kms in sync if already installed."
+        say "System packages (administrator): polaris from $host_source. Keep polaris-kms in sync if already installed."
         if [ "$manager" = pacman ]; then say 'Arch requires a full system upgrade; other installed packages may also be updated.'; fi
         if [ "$run_setup" -eq 1 ]; then say "Host setup: apply packaged input rules / load input modules with $setup_command when the booted kernel is usable."
         else say "Host setup: leave $setup_command for later."; fi
@@ -2911,6 +2989,9 @@ plan_summary() {
       say 'Keep other branches, the system installation, runtimes, remotes, pairing and app data.'
     else
       say "Channel: $channel; publisher: $NOVA_FEED/repo"
+      if [ "$channel" = beta ] && [ -n "$nova_beta_offer" ]; then
+        say "Public Nova Beta: ${nova_beta_offer%%|*} (commit ${nova_beta_offer#*|})."
+      fi
       say "Runtime: $NOVA_RUNTIME from Flathub, per user. Flatpak may install matching runtime extensions."
       say 'Nova can use network, display, GPU, input and audio. It can read Moonlight settings and access Steam userdata and Documents/Nova reports.'
       say 'Missing user sources are added. Installing a second branch can change the desktop default.'
@@ -2931,8 +3012,20 @@ short_review() {
       [ "$manager" != pacman ] || review_note 'The package hook also removes its Spaces security setup if present.'
       [ "$ostree" -eq 0 ] || [ -z "$targets" ] || review_note 'Removal takes effect after a restart.'
     else
-      say "Polaris $sep All users $sep Administrator access for system changes"
-      if [ "$manager" = rpm-ostree ]; then
+      if [ "$host_channel" = beta ]; then
+        say "Polaris Beta ${host_beta_offer%%|*} $sep All users $sep Administrator access"
+        review_note 'Install this signed public prerelease.'
+        case "$manager" in
+          rpm-ostree) review_note 'Replacing installed host packages takes effect after a restart.' ;;
+          pacman) review_note 'Arch requires a full system upgrade, including other installed packages.' ;;
+        esac
+        if [ "$run_setup" -eq 1 ]; then review_note 'Set up host input when the running kernel is ready.'
+        else review_note 'Package only. Leave host setup for later.'; fi
+      else
+        if [ -n "$host_beta_offer" ]; then host_label_review='Polaris Stable'; else host_label_review='Polaris'; fi
+        say "$host_label_review $sep All users $sep Administrator access for system changes"
+      fi
+      if [ "$host_channel" = stable ] && [ "$manager" = rpm-ostree ]; then
         if [ "$ostree_action" = after-reboot ]; then
           review_note 'Polaris is staged. Restart to use the new deployment.'
         elif [ "$ostree_action" = now ]; then
@@ -2953,7 +3046,7 @@ short_review() {
           review_note 'Set up input and start the Polaris desktop service.'
           review_note 'If a restart is needed, setup resumes at the next desktop login.'
         else review_note 'Package only. Leave host setup for later.'; fi
-      else
+      elif [ "$host_channel" = stable ]; then
         if [ -n "$installed_before" ]; then review_note "Check for updates to the installed host ($installed_before)."
         else review_note 'Install the signed host package.'; fi
         [ "$manager" != pacman ] || review_note 'Arch requires a full system upgrade, including other installed packages.'
@@ -2967,7 +3060,11 @@ short_review() {
   fi
   if has_client; then
     if has_host; then say ''; fi
-    case "$channel" in stable) channel_label=Stable ;; beta) channel_label=Beta ;; esac
+    case "$channel" in
+      stable) channel_label=Stable ;;
+      beta) channel_label=Beta
+        if [ -n "$nova_beta_offer" ]; then channel_label="Beta ${nova_beta_offer%%|*}"; fi ;;
+    esac
     say "Nova $channel_label $sep Your account $sep No administrator access"
     if [ "$operation" = uninstall ]; then
       if [ -n "$nova_before" ]; then review_note 'Remove this branch. Keep other branches, settings and pairing.'
@@ -3425,6 +3522,7 @@ interactive_review() {
     if panel_fits; then review_size=$panel_size; fi
     why="$(role_reason)"
     if [ -n "$why" ]; then say "$why"; choose_role; continue; fi
+    read_beta_offers
     case "$role" in host) review_title="$host_action" ;; client) review_title="$play_action" ;; both) review_title="$both_action" ;; esac
     review_width="$(term_columns)"
     say ''
@@ -3469,7 +3567,17 @@ interactive_review() {
         esac
       fi
     fi
-    if [ "$valid" -eq 1 ] && [ "$operation" = install ] && [ "$role" = client ]; then default_focus=a; fi
+    if [ "$operation" = install ]; then
+      if has_client; then
+        if [ "$channel" = beta ]; then set -- 'c|Use Nova Stable' "$@"
+        elif [ -n "$nova_beta_offer" ]; then set -- "c|Use Nova Beta ${nova_beta_offer%%|*}" "$@"; fi
+      fi
+      if has_host && [ -n "$host_beta_offer" ]; then
+        if [ "$host_channel" = beta ]; then set -- 'p|Use Polaris Stable' "$@"
+        else set -- "p|Use Polaris Beta ${host_beta_offer%%|*}" "$@"; fi
+      fi
+      if [ "$valid" -eq 1 ] && [ "$role" = client ]; then default_focus=a; fi
+    fi
     if [ "$operation" = install ] && has_host && [ -z "$host_options_reason" ]; then
       if [ "$valid" -eq 1 ]; then
         set -- 'o|Host options' "$@"
@@ -3489,6 +3597,7 @@ interactive_review() {
       case "$choice" in
         a|A|apply|Apply)
           [ "$valid" -eq 1 ] || continue
+          if ! recheck_selected_betas; then review_focus=''; break; fi
           if [ "$operation" = install ] && has_host && [ "$manager" = rpm-ostree ]; then
             reviewed_ostree_state="$(read_ostree_target && printf '%s\n' "$ostree_state")" || break
           fi
@@ -3504,9 +3613,9 @@ interactive_review() {
             say 'h = edit host setup'
             [ "$details_open" -eq 1 ] || set -- "$@" 'h|Change host input setup'
           fi
-          if has_client; then
-            say "c = edit Nova channel (currently $channel)"
-            [ "$details_open" -eq 1 ] || set -- "$@" 'c|Change Nova channel'
+          if has_client && [ "$operation" = uninstall ]; then
+            say "c = change the Nova branch to remove (currently $channel)"
+            [ "$details_open" -eq 1 ] || set -- "$@" 'c|Change Nova branch to remove'
           fi
           details_open=1 ;;
         o|O) if [ "$operation" = install ] && has_host && [ -z "$host_options_reason" ]; then host_options; break; fi ;;
@@ -3530,8 +3639,15 @@ interactive_review() {
             if [ "$run_setup" -eq 0 ]; then enable_kms=0; enable_headless=0; fi
             review_focus=''; break
           fi ;;
+        p|P) if has_host && [ "$operation" = install ] && [ -n "$host_beta_offer" ]; then
+            if [ "$host_channel" = beta ]; then host_channel=stable; else host_channel=beta; fi
+            review_focus=a; break
+          fi ;;
         c|C) if has_client; then
-            if [ "$channel" = stable ]; then channel=beta; else channel=stable; fi
+            if [ "$channel" = beta ]; then channel=stable
+            elif [ -n "$nova_beta_offer" ] || { [ "$operation" = uninstall ] && [ "$details_open" -eq 1 ]; }; then channel=beta
+            else continue; fi
+            if [ "$operation" = install ]; then review_focus=a; fi
             break
           fi ;;
         q|Q|quit) cancel ;;
@@ -3670,6 +3786,11 @@ else
   why="$(role_reason)"
   [ -z "$why" ] || die "$why"
   if [ "$selected_channel" -eq 1 ] && ! has_client; then die '--channel requires --role client or --role both.'; fi
+  if [ "$host_channel" = beta ]; then
+    host_beta_offer="$(published_host_beta)" || host_beta_offer=''
+    [ -n "$host_beta_offer" ] || die 'No public Polaris Beta is available for this PC. Run again with Stable.'
+    if [ "$dry_run" -eq 0 ]; then recheck_selected_betas || die 'The requested release changed before installation.'; fi
+  fi
   if [ "$operation" = uninstall ] && [ "$dry_run" -eq 0 ] && [ "$unattended" -eq 0 ]; then
     die 'Unattended removal requires --yes. Review it with --dry-run first.'
   fi

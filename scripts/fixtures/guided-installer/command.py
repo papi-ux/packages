@@ -107,6 +107,13 @@ elif tool == "ss" and args[:2] == ["-H", "-ltnpe"]:
         print(f"LISTEN 0 128 127.0.0.1:{port} *:* uid:1000 cgroup:{group}")
 elif tool == "curl" and args[-1] == f"https://127.0.0.1:{state.get('console_port')}/api/configLocale":
     print(state.get("console_reply", '{"status":true,"locale":"en"}'))
+elif tool == "curl" and "--write-out" in args:
+    # Public release discovery is a read and never writes the installer state.
+    document = state.get("public_documents", {}).get(args[-1])
+    if document is None:
+        sys.exit(22)
+    print(document if isinstance(document, str) else json.dumps(document))
+    print(200, end="")
 elif tool == "curl":
     effect()
     if args[-1].endswith("/PUBLISHED_TAG"):
@@ -352,10 +359,17 @@ elif tool == "flatpak":
         elif action == "install":
             if ref.startswith("app/") and runtime not in refs:
                 sys.exit(13)
-            if not state.get("missing_app") or ref == runtime:
+            if "--no-deploy" in args:
+                local_ref = inside(repo / "refs/remotes/nova" / ref, repo)
+                local_ref.parent.mkdir(parents=True, exist_ok=True)
+                local_ref.write_text(state.get("pulled_commit", commit) + "\n")
+            elif "--no-pull" in args:
+                refs[ref] = [args[-2], (repo / "refs/remotes/nova" / ref).read_text().strip()]
+            elif not state.get("missing_app") or ref == runtime:
                 refs[ref] = [args[-2], commit]
         elif action == "update":
-            refs[ref][1] = commit
+            refs[ref][1] = next((arg.removeprefix("--commit=") for arg in args
+                                 if arg.startswith("--commit=")), commit)
         save()
     else:
         reject()

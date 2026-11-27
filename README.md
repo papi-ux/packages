@@ -114,10 +114,22 @@ The review repeats your choice and shows what will change, who it affects, and
 when a restart may be needed. Under **Choose an action**, use the arrow keys
 or type the letter beside a choice, then press Enter. Open **View details** for the
 commands, sources, package IDs, access and manual guides. Use `h` to change
-host setup, `c` to change the Nova branch, `b` for roles and `q` to quit.
+host setup, `b` for roles and `q` to quit.
 Select **Apply** and press Enter, or use `a`.
 For **Play games from another PC**, the install review highlights **Apply**.
 Opening **View details** returns the highlight to **Apply** when the plan is ready.
+
+Stable is selected by default. When this PC can install a newer public beta,
+the main review offers **Use Polaris Beta** for the host or **Use Nova Beta**
+for the player, with the version beside each choice. Under **Do both** you can
+select either, both, or neither. Selecting a release updates the review. You
+can switch back to Stable before choosing **Apply**.
+
+Polaris installs the signed packages for the selected release. Nova installs
+the signed Beta Flatpak for your account and follows that branch for updates.
+A Beta branch currently serving a stable version does not create a beta offer.
+For scripted installs, `--host-channel beta` requests the published host beta
+for this PC. The existing `--channel beta` selects Nova's Beta branch directly.
 
 On **Stream games from this PC** or **Do both**, select **Host options**.
 Toggle either choice with Enter or Space, then choose **Done** to review it.

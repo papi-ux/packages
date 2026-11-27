@@ -30,6 +30,33 @@ ORIGINAL = {"packages": {"unrelated": "7"}, "refs": {OTHER: ["flathub", "f" * 64
 CHOOSER = "Choose a role"
 REVIEW = "[q]  Quit"
 
+def public_beta_documents(host=None, nova=None):
+    """Published HTTP responses for the regular Fedora 45 installation."""
+    stable = "v1.5.0"
+    feed = "https://updates.papi-ux.com/nova"
+    docs = {"https://repo.papi-ux.com/PUBLISHED_TAG": stable}
+    for branch, tag, commit in (("beta", nova or stable, "a" * 64), ("stable", stable, "b" * 64)):
+        docs[f"{feed}/{branch}.json"] = dict(appId="com.papi_ux.Nova", channel=branch,
+                                             arch="x86_64", version=tag, commit=commit)
+        docs[f"{feed}/repo/refs/heads/{APP}{branch}"] = commit
+    for product, tag in (("polaris", host), ("nova", nova)):
+        api = f"https://api.github.com/repos/papi-ux/{product}"
+        releases = f"https://github.com/papi-ux/{product}/releases"
+        tags = ([tag] if tag else []) + [stable]
+        docs[f"{api}/git/matching-refs/tags/v"] = [{"ref": f"refs/tags/{name}"} for name in tags]
+        rows = []
+        for name in tags:
+            assets = []
+            if product == "polaris" and name == tag:
+                for prefix, digest in (("Polaris", "d"), ("Polaris-kms", "e")):
+                    asset = f"{prefix}-fedora45-x86_64.rpm"
+                    assets.append(dict(name=asset, size=1000, state="uploaded", digest="sha256:" + digest * 64,
+                                       browser_download_url=f"{releases}/download/{name}/{asset}"))
+            rows.append(dict(tag_name=name, draft=False, prerelease=name != stable, assets=assets,
+                             published_at="2026-11-20T00:00:00Z", html_url=f"{releases}/tag/{name}"))
+        docs[f"{api}/releases?per_page=20"] = rows
+    return docs
+
 
 class RoleInstaller(unittest.TestCase):
     def setUp(self):
@@ -195,6 +222,90 @@ class RoleInstaller(unittest.TestCase):
         self.assertIn("Nothing was changed.", view)
         self.assertIn("sudo dnf install -y polaris", view)
         self.assertIn(APP + "stable", view)
+        self.no_changes()
+
+    def test_beta_actions_follow_public_release_and_selected_role(self):
+        polaris, nova = "v1.5.1-beta.2", "v1.6.0-beta.3"
+        for host_tag, nova_tag, role in ((None, None, "both"), (polaris, None, "both"),
+                                         (None, nova, "both"), (polaris, nova, "host"),
+                                         (polaris, nova, "client"), (polaris, nova, "both")):
+            with self.subTest(host=host_tag, nova=nova_tag, role=role):
+                self.change(public_documents=public_beta_documents(host_tag, nova_tag))
+                view = self.terminal([(REVIEW, "q\n")], args=["--role", role])
+                self.assertEqual("Use Polaris Beta " + polaris in view, bool(host_tag and role != "client"))
+                self.assertEqual("Use Nova Beta " + nova in view, bool(nova_tag and role != "host"))
+                self.assertNotIn("Use Polaris Stable", view)
+                self.assertNotIn("Use Nova Stable", view)
+        self.no_changes()
+
+    def test_both_betas_can_be_selected_and_reversed_independently(self):
+        polaris, nova = "v1.5.1-beta.2", "v1.6.0-beta.3"
+        self.change(public_documents=public_beta_documents(polaris, nova))
+        view = self.terminal([(REVIEW, key + "\n") for key in ("p", "c", "p", "c", "q")], args=["--role", "both"])
+        menus = view.split("Choose an action")[1:]
+        self.assertEqual(len(menus), 5, view)
+        for menu, host, player in zip(menus, ("Beta", "Stable", "Stable", "Beta", "Beta"),
+                                      ("Beta", "Beta", "Stable", "Stable", "Beta")):
+            self.assertIn("Use Polaris " + host, menu)
+            self.assertIn("Use Nova " + player, menu)
+        self.assertIn("Polaris Beta " + polaris, view)
+        self.assertIn("Nova Beta " + nova, view)
+        self.no_changes()
+
+    def test_public_nova_beta_keyboard_install_and_repeat_use_reviewed_commit(self):
+        self.change(public_documents=public_beta_documents(nova="v1.6.0-beta.3"))
+        self.env.update(NO_COLOR="1", TERM="xterm-256color")
+        for repeat in (False, True):
+            view = self.terminal([(REVIEW, "\x1b[B\n"), ("Use Nova Stable", "\n")],
+                                 args=["--role", "client"], size=(64, 16))
+            self.assertIn("Nova Beta v1.6.0-beta.3", view)
+            self.assertIn("Nova installation verified", view)
+            self.assertEqual(self.state["refs"][APP + "beta"], ["nova", "a" * 64])
+            self.assertNotIn(APP + "stable", self.state["refs"])
+            commands = self.records("effects")
+            if repeat:
+                self.assertTrue(any("--commit=" + "a" * 64 in cmd for cmd in commands))
+            else:
+                self.assertTrue(any("--no-deploy" in cmd for cmd in commands))
+                self.assertTrue(any("--no-pull" in cmd for cmd in commands))
+        self.assertEqual(self.records("privilege"), [])
+
+    def test_withdrawn_nova_beta_stops_both_before_host_apply(self):
+        self.change(public_documents=public_beta_documents(nova="v1.6.0-beta.3"))
+        def withdraw():
+            self.change(public_documents=public_beta_documents())
+        view = self.terminal([(REVIEW, "c\n"), (REVIEW, "a\n", withdraw), (REVIEW, "q\n")],
+                             args=["--role", "both"])
+        self.assertIn("The Nova Beta changed or is no longer available.", view)
+        self.assertNotIn("Use Nova Beta", view.split("The Nova Beta changed")[-1])
+        self.no_changes()
+
+    def test_changed_host_asset_stops_before_both_apply(self):
+        tag = "v1.5.1-beta.2"
+        documents = public_beta_documents(host=tag)
+        self.change(public_documents=documents)
+        def replace():
+            listing = documents["https://api.github.com/repos/papi-ux/polaris/releases?per_page=20"]
+            listing[0]["assets"][0]["digest"] = "sha256:" + "f" * 64
+            self.change(public_documents=documents)
+        view = self.terminal([(REVIEW, "p\n"), (REVIEW, "a\n", replace), (REVIEW, "q\n")],
+                             args=["--role", "both"])
+        self.assertIn("The Polaris Beta changed or is no longer available.", view)
+        self.assertIn("Use Polaris Beta " + tag, view.split("The Polaris Beta changed")[-1])
+        self.no_changes()
+
+    def test_downloaded_nova_beta_must_match_before_deployment(self):
+        self.change(public_documents=public_beta_documents(nova="v1.6.0-beta.3"), pulled_commit="c" * 64)
+        view = self.terminal([(REVIEW, "c\n"), (REVIEW, "a\n")], args=["--role", "client"], status=1)
+        self.assertIn("downloaded Nova Beta differs", view)
+        self.assertNotIn(APP + "beta", self.state["refs"])
+        self.assertFalse(any("--no-pull" in cmd for cmd in self.records("effects")))
+
+    def test_explicit_host_beta_requires_an_installable_public_release(self):
+        self.change(public_documents=public_beta_documents())
+        self.assertIn("No public Polaris Beta", self.run_cli("--role", "host", "--host-channel", "beta", status=1))
+        for args in (("--role", "client"), ("--uninstall",)):
+            self.assertIn("--host-channel requires", self.run_cli(*args, "--host-channel", "beta", status=1))
         self.no_changes()
 
     def test_arrow_only_host_options_review_and_cancel(self):
@@ -546,6 +657,7 @@ else:
 
     def test_piped_entrypoint_edit_back_and_apply_both(self):
         # Same stdin topology as curl | sh. cat only supplies checked-in bytes.
+        self.change(public_documents=public_beta_documents(nova="v1.6.0-beta.3"))
         self.env.update(NO_COLOR="1", TERM="xterm-256color")
         view = self.terminal([(CHOOSER, "3\n"), (REVIEW, "d\n"), (REVIEW, "h\n"), (REVIEW, "b\n"),
                               (CHOOSER, "2\n"), (REVIEW, "c\n"), (REVIEW, "b\n"),
