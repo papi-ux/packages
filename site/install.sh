@@ -1363,6 +1363,183 @@ if [ -z "$host_options_reason" ] && ! command -v python3 >/dev/null 2>&1; then
 fi
 if host_options_selected && [ -n "$host_options_reason" ]; then die "$host_options_reason"; fi
 
+read_host_option_status() {
+  kms_status='' boot_status=''
+  [ -z "${host_options_reason:-}" ] || return 0
+  kms_status="$(python3 -IB - 2>/dev/null <<'POLARIS_OPTION_STATUS'
+import grp
+import os
+from pathlib import Path
+import pwd
+import stat
+import subprocess
+
+UNIT = Path("/usr/lib/systemd/user/polaris.service")
+HOST = Path("/usr/bin/polaris")
+KMS = Path("/usr/libexec/polaris/polaris-kms")
+LINGER = Path("/var/lib/systemd/linger")
+RUN_USER = Path("/run/user")
+PROC = Path("/proc")
+USER_SLICE = Path("/sys/fs/cgroup/user.slice")
+
+
+def output(*args, env):
+    try:
+        result = subprocess.run(args, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=1)
+        return result.stdout.strip() if result.returncode == 0 else ""
+    except (OSError, subprocess.TimeoutExpired, UnicodeError):
+        return ""
+
+
+def service_properties(name, properties, env):
+    # Connect only to this account's already-running manager. Even systemctl's
+    # session-bus fallback must never open a socket-activated desktop bus here.
+    private = Path(env["XDG_RUNTIME_DIR"]) / "systemd/private"
+    try:
+        info = private.lstat()
+    except OSError:
+        return {}
+    if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.geteuid() or private.resolve() != private:
+        return {}
+    data = output("systemctl", "--user", "--no-ask-password", "show", name,
+                  f"--property={properties}", env=env)
+    return dict(line.split("=", 1) for line in data.splitlines() if "=" in line)
+
+
+def exact_override(path, uid):
+    with open(path, opener=lambda p, flags: os.open(p, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as file:
+        info = os.fstat(file.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid not in (0, uid) or info.st_size > 4096:
+            return False
+        lines = [line.strip() for line in file.read(4097).splitlines()
+                 if line.strip() and not line.lstrip().startswith(("#", ";"))]
+    return lines == ["[Service]", "ExecStart=", f"ExecStart={KMS}"]
+
+
+def parked_label(uid, group):
+    # A parked file can outlive the login it was waiting for. Only the
+    # selected account's actual service manager can prove it still lacks access.
+    scope = USER_SLICE / f"user-{uid}.slice/user@{uid}.service/init.scope/cgroup.procs"
+    try:
+        for pid in scope.read_text().split():
+            process = PROC / pid
+            argv = (process / "cmdline").read_bytes().split(b"\0")
+            if argv[0].rsplit(b"/", 1)[-1] != b"systemd" or b"--user" not in argv[1:]:
+                continue
+            fields = dict(line.split(":", 1) for line in (process / "status").read_text().splitlines())
+            if ([int(n) for n in fields["Uid"].split()] == [uid] * 4
+                    and group not in map(int, (fields["Gid"] + " " + fields["Groups"]).split())):
+                return "Waiting for sign-in"
+    except (OSError, KeyError, ValueError):
+        pass
+    return "Pending"
+
+
+def kms_label(active, parked, account, service, env):
+    if active.parent.resolve() != active.parent:
+        return ""
+    pending = os.path.lexists(parked)
+    if pending == os.path.lexists(active) or not exact_override(parked if pending else active, account.pw_uid):
+        return ""
+    # getgrouplist asks NSS what the next login receives, including userdb on
+    # rpm-ostree. The installer's own process groups can predate enrollment.
+    group = grp.getgrnam("polaris-kms").gr_gid
+    info = KMS.lstat()
+    if (info.st_mode != (stat.S_IFREG | 0o750) or info.st_uid != 0 or info.st_gid != group
+            or os.statvfs(KMS).f_flag & (os.ST_NOSUID | os.ST_NOEXEC)
+            or group not in os.getgrouplist(account.pw_name, account.pw_gid)
+            or output("getcap", "-n", str(KMS), env=env) != f"{KMS} cap_sys_admin=ep"):
+        return ""
+    if pending:
+        if any(active.parent.glob("*.conf")) or (service and not uses_command(service, HOST)):
+            return ""
+        return parked_label(account.pw_uid, group)
+    if not uses_command(service, KMS) or not any(
+            Path(path).resolve() == active for path in service.get("DropInPaths", "").split()):
+        return ""
+    pid = service.get("MainPID", "")
+    if service.get("ActiveState") == "active" and pid.isdecimal() and int(pid) > 0:
+        try:
+            proc = PROC / pid
+            if proc.stat().st_uid == account.pw_uid and (proc / "exe").samefile(KMS):
+                return "Already on"
+        except OSError:
+            pass  # The capability-bearing executable can be hidden from its own account.
+    return "Configured"
+
+
+def uses_command(service, binary):
+    command = service.get("ExecStart", "")
+    return (service.get("LoadState") == "loaded" and service.get("FragmentPath") == str(UNIT)
+            and service.get("NeedDaemonReload") == "no"
+            and command.startswith(f"{{ path={binary} ; argv[]={binary} ;") and command.count("{ path=") == 1)
+
+
+def boot_label(link, account, service, env, kms):
+    marker = (LINGER / account.pw_name).lstat()
+    if (not stat.S_ISREG(marker.st_mode) or marker.st_uid != 0 or link.parent.resolve() != link.parent
+            or not link.is_symlink() or link.resolve(strict=True) != UNIT):
+        return ""
+    if kms not in ("Already on", "Configured") and not (
+            uses_command(service, HOST) and HOST.is_file() and os.access(HOST, os.X_OK)):
+        return ""
+    target = service_properties("default.target", "Wants,LoadState,ActiveState,NeedDaemonReload", env)
+    if (target.get("LoadState") == "loaded" and target.get("NeedDaemonReload") == "no"
+            and UNIT.name in target.get("Wants", "").split()):
+        if target.get("ActiveState") == service.get("ActiveState") == "active":
+            return "Already on"
+        return "Configured"
+    return ""
+
+
+def read_status():
+    uid = os.geteuid()
+    if uid == 0:
+        account = pwd.getpwnam(os.environ.get("SUDO_USER", ""))
+        if account.pw_uid == 0:
+            return "", ""
+        # Read desktop-owned paths and talk to the manager as its owner. This
+        # only drops credentials in this process. No sudo, PAM or login session.
+        os.initgroups(account.pw_name, account.pw_gid)
+        os.setgid(account.pw_gid)
+        os.setuid(account.pw_uid)
+    else:
+        account = pwd.getpwuid(uid)
+    info = UNIT.lstat()
+    home = Path(account.pw_dir)
+    if not home.is_absolute() or not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+        return "", ""
+    config = home.resolve(strict=True) / ".config/systemd/user"
+    active = config / "polaris.service.d/20-polaris-kms.conf"
+    parked = active.with_suffix(".conf.disabled-until-relogin")
+    link = config / "default.target.wants/polaris.service"
+    if not any(os.path.lexists(path) for path in (active, parked, link)):
+        return "", ""
+    runtime = RUN_USER / str(account.pw_uid)
+    env = {"PATH": "/usr/bin:/usr/sbin", "LC_ALL": "C", "XDG_RUNTIME_DIR": str(runtime),
+           "DBUS_SESSION_BUS_ADDRESS": f"unix:path={runtime}/systemd/private"}
+    service = service_properties(UNIT.name, "LoadState,FragmentPath,NeedDaemonReload,ExecStart,"
+                                 "ActiveState,MainPID,DropInPaths", env)
+    kms = boot = ""
+    try:
+        kms = kms_label(active, parked, account, service, env)
+    except (OSError, KeyError, ValueError, RuntimeError):
+        pass
+    try:
+        boot = boot_label(link, account, service, env, kms)
+    except (OSError, ValueError, RuntimeError):
+        pass
+    return kms, boot
+
+
+if __name__ == "__main__":
+    print("|".join(read_status()))
+POLARIS_OPTION_STATUS
+)" || kms_status='|'
+  boot_status=${kms_status#*|}
+  kms_status=${kms_status%%|*}
+}
+
 host_options_summary() {
   if [ "$enable_kms" -eq 1 ]; then
     say '  Enable KMS capture. Install the signed helper and grant this account display access.'
