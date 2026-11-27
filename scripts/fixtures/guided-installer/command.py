@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Stateful command boundaries for the guided installer. No network or system writes."""
 import base64
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -48,6 +49,13 @@ def inside(path, directory):
     if directory.resolve() not in value.parents:
         reject()
     return value
+
+
+def release_package(path):
+    # The integration fixture models headers. Native signature and solver
+    # tests exercise actual packages independently.
+    meta = json.loads(inside(path, owned_tmp).read_bytes())
+    return meta["name"], meta["version"], hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
 owned_tmp = inside(os.environ["TMPDIR"], root)
@@ -116,7 +124,13 @@ elif tool == "curl" and "--write-out" in args:
     print(200, end="")
 elif tool == "curl":
     effect()
-    if args[-1].endswith("/PUBLISHED_TAG"):
+    if args[-1].startswith("https://github.com/papi-ux/polaris/releases/download/"):
+        asset = args[-1].rsplit("/", 1)[-1]
+        payload = state.get("public_assets", {}).get(asset)
+        if not payload or "--output" not in args:
+            reject()
+        inside(args[args.index("--output") + 1], owned_tmp).write_text(payload)
+    elif args[-1].endswith("/PUBLISHED_TAG"):
         print("v1.5.0")
     elif args[-1].endswith("/polaris.gpg"):
         if "--output" in args:
@@ -132,11 +146,23 @@ elif tool == "rpmkeys":
     inside(args[1], owned_tmp)
     if "--list" in args:
         print(state.get("rpm_fingerprint", fp).lower() + " issuer")
+    elif "--checksig" in args:
+        release_package(args[-1])
     elif "--import" not in args:
         reject()
 elif tool == "rpm":
     packages = state["packages"]
-    if (args[:3] == ["-q", "--qf", "%{NAME} %{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}\\n"]
+    if args[:2] == ["-qa", "--qf"] and "%{SHA256HEADER}" in args[2]:
+        for name in args[3:]:
+            if name in packages:
+                header = state.get("rpm_headers", {}).get(name, "f" * 64)
+                print(name, "0:" + packages[name], "x86_64", header)
+    elif "-qp" in args:
+        name, evr, header = release_package(args[-1])
+        print(f"{name}|0:{evr}|x86_64|{header}", end="")
+    elif args[0] == "--eval" and os.environ.get("BETA_INSTALLED") == os.environ.get("BETA_WANTED"):
+        print(0)
+    elif (args[:3] == ["-q", "--qf", "%{NAME} %{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}\\n"]
             and args[3:] in (["polaris.x86_64", "polaris-kms.x86_64"], ["polaris", "polaris-kms"])):
         for name in ("polaris", "polaris-kms"):
             if name not in packages:
@@ -169,7 +195,16 @@ elif tool == "rpm":
         reject()
 elif tool == "dnf" and args[:1] in (["install"], ["upgrade"]):
     effect()
-    targets = {name: version for name in args[1:] if not name.startswith("-")}
+    targets = {}
+    for arg in args[1:]:
+        if arg.startswith("-"):
+            continue
+        if arg.endswith(".rpm"):
+            name, evr, header = release_package(arg)
+            targets[name] = evr
+            state.setdefault("rpm_headers", {})[name] = header
+        else:
+            targets[arg] = version
     state["packages"].update(state.get("transaction_packages", targets))
     save()
 elif tool == "install":

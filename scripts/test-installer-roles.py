@@ -30,6 +30,13 @@ ORIGINAL = {"packages": {"unrelated": "7"}, "refs": {OTHER: ["flathub", "f" * 64
 CHOOSER = "Choose a role"
 REVIEW = "[q]  Quit"
 
+
+def fedora_beta_packages(tag):
+    evr = tag[1:].replace("-beta.", "~beta.") + "-1"
+    return {f"{name.capitalize()}-fedora45-x86_64.rpm": json.dumps(dict(name=name, version=evr))
+            for name in ("polaris", "polaris-kms")}
+
+
 def public_beta_documents(host=None, nova=None):
     """Published HTTP responses for the regular Fedora 45 installation."""
     stable = "v1.5.0"
@@ -48,9 +55,9 @@ def public_beta_documents(host=None, nova=None):
         for name in tags:
             assets = []
             if product == "polaris" and name == tag:
-                for prefix, digest in (("Polaris", "d"), ("Polaris-kms", "e")):
-                    asset = f"{prefix}-fedora45-x86_64.rpm"
-                    assets.append(dict(name=asset, size=1000, state="uploaded", digest="sha256:" + digest * 64,
+                for asset, payload in fedora_beta_packages(tag).items():
+                    digest = hashlib.sha256(payload.encode()).hexdigest()
+                    assets.append(dict(name=asset, size=len(payload), state="uploaded", digest="sha256:" + digest,
                                        browser_download_url=f"{releases}/download/{name}/{asset}"))
             rows.append(dict(tag_name=name, draft=False, prerelease=name != stable, assets=assets,
                              published_at="2026-11-20T00:00:00Z", html_url=f"{releases}/tag/{name}"))
@@ -74,7 +81,7 @@ class RoleInstaller(unittest.TestCase):
             path.parent.mkdir(parents=True)
             path.write_text("fixture player data\n")
         for cmd in ("sh", "awk", "chmod", "cut", "date", "dd", "grep", "head", "mkdir", "mktemp",
-                    "rm", "sed", "sha256sum", "sleep", "stty", "tail", "tr", "wc"):
+                    "rm", "sed", "sha256sum", "sleep", "sort", "stty", "tail", "tr", "wc"):
             (self.bin / cmd).symlink_to(shutil.which(cmd))
         # Host status reads the real account home, manager and process table.
         # Model those facts alongside this fixture's package inventory.
@@ -251,6 +258,29 @@ class RoleInstaller(unittest.TestCase):
         self.assertIn("Polaris Beta " + polaris, view)
         self.assertIn("Nova Beta " + nova, view)
         self.no_changes()
+
+    def apply_channel_pair(self, host_beta, nova_beta):
+        tag = "v1.5.1-beta.2"
+        self.change(public_documents=public_beta_documents(tag, "v1.6.0-beta.3"),
+                    public_assets=fedora_beta_packages(tag))
+        keys = (["p"] if host_beta else []) + (["c"] if nova_beta else []) + ["a"]
+        self.terminal([(REVIEW, key + "\n") for key in keys], args=["--role", "both", "--no-setup"])
+        self.assertEqual(self.state["packages"]["polaris"], "1.5.1~beta.2-1" if host_beta else "1.5.0-1")
+        self.assertNotIn("polaris-kms", self.state["packages"])
+        installed_apps = {ref for ref in self.state["refs"] if ref.startswith(APP)}
+        self.assertEqual(installed_apps, {APP + ("beta" if nova_beta else "stable")})
+
+    def test_both_apply_stable_with_public_offers(self):
+        self.apply_channel_pair(False, False)
+
+    def test_both_apply_polaris_beta_and_nova_stable(self):
+        self.apply_channel_pair(True, False)
+
+    def test_both_apply_polaris_stable_and_nova_beta(self):
+        self.apply_channel_pair(False, True)
+
+    def test_both_apply_two_independent_betas(self):
+        self.apply_channel_pair(True, True)
 
     def test_public_nova_beta_keyboard_install_and_repeat_use_reviewed_commit(self):
         self.change(public_documents=public_beta_documents(nova="v1.6.0-beta.3"))
