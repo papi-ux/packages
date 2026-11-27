@@ -296,7 +296,8 @@ class RoleInstaller(unittest.TestCase):
         self.change(public_documents=public_beta_documents(nova="v1.6.0-beta.3"))
         self.env.update(NO_COLOR="1", TERM="xterm-256color")
         for repeat in (False, True):
-            view = self.terminal([(REVIEW, "\x1b[B\n"), ("Use Nova Stable", "\n")],
+            select_beta = "\n" if repeat else "\x1b[B\n"
+            view = self.terminal([(REVIEW, select_beta), ("Use Nova Stable", "\n")],
                                  args=["--role", "client"], size=(64, 16))
             self.assertIn("Nova Beta v1.6.0-beta.3", view)
             self.assertIn("Nova installation verified", view)
@@ -309,6 +310,41 @@ class RoleInstaller(unittest.TestCase):
                 self.assertTrue(any("--no-deploy" in cmd for cmd in commands))
                 self.assertTrue(any("--no-pull" in cmd for cmd in commands))
         self.assertEqual(self.records("privilege"), [])
+
+    def test_returning_beta_player_chooses_before_adding_stable(self):
+        self.run_cli("--role", "client", "--channel", "beta")
+        before = self.records("effects")
+        self.env.update(NO_COLOR="1", TERM="xterm-256color")
+        for role in ("client", "both"):
+            with self.subTest(role=role):
+                view = self.terminal([(REVIEW, "\n"), ("Manual player:", "q\n")],
+                                     args=["--role", role], size=(80, 24))
+                self.assertIn("Nova Beta is installed.", view)
+                self.assertIn("Enter = View details.", view)
+                self.assertEqual(self.records("effects"), before)
+        self.assertNotIn(APP + "stable", self.state["refs"])
+        self.terminal([(REVIEW, "\n")], args=["--role", "client", "--channel", "stable"], size=(80, 24))
+        self.assertIn(APP + "stable", self.state["refs"])
+        self.assertIn(APP + "beta", self.state["refs"])
+
+    def test_returning_beta_player_in_both_can_reselect_the_public_beta(self):
+        self.change(public_documents=public_beta_documents(host="v1.5.1-beta.2", nova="v1.6.0-beta.3"))
+        self.run_cli("--role", "client", "--channel", "beta")
+        before = self.records("effects")
+        self.env.update(NO_COLOR="1", TERM="xterm-256color")
+        view = self.terminal([(REVIEW, "\n"), ("Use Nova Stable", "q\n")], args=["--role", "both"])
+        self.assertIn("Enter = Use Nova Beta v1.6.0-beta.3.", view)
+        self.assertEqual(self.records("effects"), before)
+        self.terminal([(REVIEW, "p\n"), ("Use Polaris Stable", "\n"), ("Use Nova Stable", "q\n")],
+                      args=["--role", "both"])
+        self.assertEqual(self.records("effects"), before)
+
+    def test_returning_beta_player_can_select_apply_to_add_stable(self):
+        self.run_cli("--role", "client", "--channel", "beta")
+        old_beta = self.state["refs"][APP + "beta"]
+        self.terminal([(REVIEW, "a\n")], args=["--role", "client"])
+        self.assertIn(APP + "stable", self.state["refs"])
+        self.assertEqual(self.state["refs"][APP + "beta"], old_beta)
 
     def test_withdrawn_nova_beta_stops_both_before_host_apply(self):
         self.change(public_documents=public_beta_documents(nova="v1.6.0-beta.3"))

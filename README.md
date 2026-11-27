@@ -122,8 +122,11 @@ or type the letter beside a choice, then press Enter. Open **View details** for 
 commands, sources, package IDs, access and manual guides. Use `h` to change
 host setup, `b` for roles and `q` to quit.
 Select **Apply** and press Enter, or use `a`.
-For **Play games from another PC**, the install review highlights **Apply**.
-Opening **View details** returns the highlight to **Apply** when the plan is ready.
+On a fresh player install, the review highlights **Apply**. Opening **View details**
+returns the highlight to **Apply** when the plan is ready.
+If Nova Beta is your only installed branch, the review highlights **Use Nova Beta**
+when a newer public beta is available, or **View details** otherwise. Choose
+**Apply** on the Stable plan to install Stable alongside Beta.
 
 Stable is selected by default. When this PC can install a newer public beta,
 the main review offers **Use Polaris Beta** for the host or **Use Nova Beta**

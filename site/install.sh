@@ -2102,7 +2102,7 @@ has_client() { [ "$role" = client ] || [ "$role" = both ]; }
 # release again before either product may change the machine.
 read_beta_offers() {
   if ! has_host; then host_channel=stable; fi
-  if ! has_client; then channel=stable; fi
+  if ! has_client; then channel=stable; selected_channel=0; fi
   [ "$operation" = install ] || return 0
   # The two release services are independent. On Both, a slow or offline
   # service should cost at most one lookup timeout before the review opens.
@@ -2147,6 +2147,7 @@ recheck_selected_betas() {
     if [ "$offer" != "$nova_beta_offer" ]; then
       nova_beta_offer=$offer
       channel=stable
+      selected_channel=0
       say 'The selected Nova Beta could not be verified. Review the available choices again.'
       beta_changed=1
     fi
@@ -2354,6 +2355,7 @@ host_options_summary() {
 # The user installation can be empty. Avoid initializing its repo just to draw
 # the review. Every mutating command selects --user explicitly.
 user_flatpak="${FLATPAK_USER_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/flatpak}"
+nova_add_stable_note='Nova Beta is installed. Adding Stable can change your desktop launcher.'
 flathub_url='https://dl.flathub.org/repo'
 nova_launch() { printf 'flatpak run --user %s --standalone' "$nova_ref"; }
 
@@ -2438,7 +2440,7 @@ make_nova_tmp() {
 
 nova_inventory() {
   nova_ref="app/$NOVA_APP/x86_64/$channel"
-  nova_before='' runtime_present=0 remotes=''
+  nova_before='' nova_adds_stable=0 runtime_present=0 remotes=''
   [ -d "$user_flatpak/repo" ] || return 0
   apps="$(flatpak list --user --app --columns=application,arch,branch)" || die 'Could not read installed user Flatpaks.'
   component='[A-Za-z0-9._-]+'
@@ -2456,6 +2458,9 @@ nova_inventory() {
   if [ -n "$nova_before" ]; then
     origin="$(flatpak info --user --show-origin "$nova_ref")" || die 'Could not read the installed Nova origin.'
     [ "$origin" = nova ] || die "The installed $nova_ref belongs to another origin. See $nova_manual"
+  elif [ "$operation:$channel" = install:stable ] &&
+      printf '%s\n' "$apps" | grep -Fxq "$NOVA_APP${flatpak_tab}x86_64${flatpak_tab}beta"; then
+    nova_adds_stable=1
   fi
   [ "$operation" = install ] || return 0
   read_remotes
@@ -2476,7 +2481,10 @@ manage_nova() {
     nova_commit=${nova_beta_offer#*|}
   fi
   step_title='Nova'
-  [ "$review_only" -eq 0 ] || say "Nova $channel in this user installation: ${nova_before:-absent}."
+  if [ "$review_only" -eq 1 ]; then
+    say "Nova $channel in this user installation: ${nova_before:-absent}."
+    [ "$nova_adds_stable" -eq 0 ] || say "$nova_add_stable_note"
+  fi
   if [ "$operation" = uninstall ]; then
     if [ -z "$nova_before" ]; then say "Nova: $nova_ref is already absent for this user."; return 0; fi
     open_log
@@ -3792,6 +3800,7 @@ short_review() {
       else review_note 'Already absent for this account. Keep settings and pairing.'; fi
     else
       if [ -n "$nova_before" ]; then review_note 'Check for updates to the installed player.'
+      elif [ "$nova_adds_stable" -eq 1 ]; then review_note "$nova_add_stable_note"
       else review_note 'Install signed Nova. A second branch can change the desktop default.'; fi
       [ "$runtime_present" -eq 1 ] || review_note 'Add the KDE runtime from Flathub. Add missing user sources as needed.'
       review_note 'Uses display, GPU, controllers, audio, network and local gaming files.'
@@ -3850,15 +3859,14 @@ REVIEW_TEXT
 review_commands() (
   dry_run=1
   review_only=1
+  nova_adds_stable=0
   run_selection || exit "$?"
   if [ "${1:-}" = preview ]; then
     summary="$(short_review)" || exit "$?"
     settle_review_heading >&3
     print_review_summary "$summary" >&3
-    # The final record is the height of the displayed review. The caller keeps
-    # the preceding command output for Details and the pre-Apply comparison.
-    printf '\n'
-    fitting_text_rows "$review_size" "$lf$review_title$lf$summary"
+    # Keep UI metadata separate from the command output compared before Apply.
+    printf '\n%s %s\n' "$(fitting_text_rows "$review_size" "$lf$review_title$lf$summary")" "$nova_adds_stable"
   fi
 )
 
@@ -4266,8 +4274,11 @@ interactive_review() {
     fi
     read_beta_offers
     valid=1
+    adding_stable=0
     if plan="$(review_commands preview 2>&1)"; then
-      review_rows=${plan##*"$lf"}
+      review_meta=${plan##*"$lf"}
+      review_rows=${review_meta%% *}
+      adding_stable=${review_meta##* }
       plan="$(printf '%s' "${plan%"$lf"*}")"
     else
       valid=0
@@ -4318,10 +4329,20 @@ interactive_review() {
         set -- "$@" 'o|Host options'
       fi
     fi
-    if [ "$valid" -eq 1 ]; then set -- 'a|Apply' "$@"
+    if [ "$valid" -eq 1 ]; then
+      set -- 'a|Apply' "$@"
+      if [ "$adding_stable:$selected_channel" = 1:0 ]; then
+        # A returning Beta player can deliberately add Stable with Apply.
+        # Host options and a bare Enter do not imply a Nova branch switch.
+        if [ -n "$nova_beta_offer" ]; then default_focus=c; else default_focus=d; fi
+        [ "$review_focus" != a ] || review_focus=''
+      fi
     else review_focus=''; fi
     case "$review_focus" in a|d) ;; *) review_focus=$default_focus ;; esac
-    case "$review_focus" in o) enter_label='Host options' ;; a) enter_label=Apply ;; *) enter_label='View details' ;; esac
+    case "$review_focus" in
+      o) enter_label='Host options' ;; a) enter_label=Apply ;;
+      c) enter_label="Use Nova Beta ${nova_beta_offer%%|*}" ;; *) enter_label='View details' ;;
+    esac
     while :; do
       panel_kind=review
       action_answer "Enter = $enter_label." "$review_focus" "$@" 'b|Back to roles' 'q|Quit' || cancel
@@ -4393,7 +4414,7 @@ interactive_review() {
             if [ "$channel" = beta ]; then channel=stable
             elif [ -n "$nova_beta_offer" ] || { [ "$operation" = uninstall ] && [ "$details_open" -eq 1 ]; }; then channel=beta
             else continue; fi
-            if [ "$operation" = install ]; then clear_visible_review; review_focus=a; fi
+            if [ "$operation" = install ]; then selected_channel=1; clear_visible_review; review_focus=a; fi
             break
           fi ;;
         q|Q|quit) cancel ;;
