@@ -3418,8 +3418,7 @@ short_review() {
         if [ "$run_setup" -eq 1 ]; then review_note 'Set up host input when the running kernel is ready.'
         else review_note 'Package only. Leave host setup for later.'; fi
       else
-        if [ -n "$host_beta_offer" ]; then host_label_review='Polaris Stable'; else host_label_review='Polaris'; fi
-        say "$host_label_review $sep All users $sep Administrator access for system changes"
+        say "Polaris Stable $sep All users $sep Administrator access for system changes"
       fi
       if [ "$host_channel" = stable ] && [ "$manager" = rpm-ostree ]; then
         if [ "$ostree_action" = after-reboot ]; then
@@ -4004,6 +4003,9 @@ interactive_review() {
           review_rows=0
           system_details
           plan_summary
+          if [ "$operation" = install ]; then
+            say 'Beta choices appear in the review when a public prerelease is available for this PC.'
+          fi
           printf '%s\n' "$plan"
           if [ "$operation" = install ] && has_host; then
             say 'h = edit host setup'
