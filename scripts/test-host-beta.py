@@ -179,6 +179,16 @@ class Deployment(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "override"):
             self.plan()
 
+    def test_live_applied_commit_is_usable_but_an_unattributed_unlock_is_not(self):
+        self.live = PAIR
+        target = self.stage()
+        target["requested-local-packages"] = self.pending = PAIR
+        self.boot.update({"unlocked": "transient", "live-replaced": STAGE})
+        self.assertEqual(self.plan()[8], "now")
+        del self.boot["live-replaced"]
+        with self.assertRaisesRegex(SystemExit, "unlocked"):
+            self.plan()
+
     def test_refuse_pending_removal_and_active_transaction(self):
         self.boot["requested-local-packages"] = self.live = PAIR
         target = self.stage()

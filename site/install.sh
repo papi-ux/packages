@@ -618,6 +618,12 @@ def selected_rpms(packages):
 def identity(packages, name):
     return f"{name}-{packages[name]}" if name in packages else "-"
 
+def commit_packages(commit):
+    rows = output("rpm-ostree", "db", "list", commit).splitlines()
+    if len(rows) < 2 or rows[0] != "ostree commit: " + commit:
+        raise ValueError("could not read the deployment RPM inventory")
+    return selected_rpms(row.strip() for row in rows[1:])
+
 def package_headers(root, versions):
     args = ["rpm"] + (["--root", str(root)] if root else [])
     rows = output(*args, "-qa", "--qf", "%{NEVRA}|%{SHA256HEADER}\\n", *selected).splitlines()
@@ -665,10 +671,7 @@ try:
     staged = {}
     if waiting:
         # The unfiltered list reads package metadata from this immutable commit.
-        rows = output("rpm-ostree", "db", "list", target_id).splitlines()
-        if len(rows) < 2 or rows[0] != "ostree commit: " + target_id:
-            raise ValueError("could not read the staged RPM inventory")
-        staged = selected_rpms(row.strip() for row in rows[1:])
+        staged = commit_packages(target_id)
     target_rpms = staged if waiting else live
     if inspect_layer and kms != "1" and not any("polaris-kms" in pkgs for pkgs in (live, staged)):
         selected = names[:1]
@@ -731,7 +734,17 @@ try:
                 if receipt.read_text().strip() == expected and local == target_rpms:
                     recovery = target_rpms["polaris"].removesuffix(".x86_64")
         if channel == "beta" or stable_floor:
-            if boot["unlocked"] != "none" or target["unlocked"] != "none":
+            # rpm-ostree itself transiently unlocks /usr for apply-live.
+            # Bind that state to its immutable commit and the running RPMs.
+            # A later staged update may already have a different checksum.
+            if boot["unlocked"] == "transient" and boot.get("live-replaced"):
+                applied = checksum(boot["live-replaced"])
+                applied_rpms = staged if waiting and target_id == applied else commit_packages(applied)
+                if applied_rpms != live:
+                    raise ValueError("the live-applied commit differs from the running Polaris RPMs")
+            elif boot["unlocked"] != "none":
+                raise ValueError("the deployment has unlocked RPM state")
+            if waiting and target["unlocked"] != "none":
                 raise ValueError("the deployment has unlocked RPM state")
             if waiting and set(live) - set(staged):
                 raise ValueError("the pending deployment already removes a Polaris package; boot it first")
