@@ -140,6 +140,8 @@ compatible Polaris update**. The installer saves your KMS choice for a compatibl
 deployment. Startup before sign-in can still finish if you selected it. To stop
 waiting, select **Cancel request** in Host review and confirm. If an older
 installer saved the request, a normal Host **Apply** updates its sign-in helper.
+After a compatible update, choose **Finish request** in Host review if the
+sign-in helper needs your administrator password.
 Automation can explicitly request these options with `--enable-kms` and
 `--enable-headless-boot`. Both require host setup.
 

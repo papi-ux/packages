@@ -1955,7 +1955,7 @@ def image_requests():
                     or (suffix and suffix != "-" + deployment)
                     or plan.get("kms") is not True or type(plan.get("headless")) is not bool
                     or set(plan) - {"kms", "headless", "account", "uid", "next_deployment", "wait_update",
-                                    "wait_manager", "wait_boot", "headless_done"}
+                                    "wait_manager", "wait_boot", "headless_done", "finish_in_terminal"}
                     or entry.stat().st_uid != os.getuid() or program.lstat().st_uid != os.getuid()
                     or entry.read_bytes() != entry_bytes(deployment, plan, program) or not our_helper(program)):
                 continue
@@ -2003,7 +2003,7 @@ def on_selected_boot(boot, deployment, plan):
     return boot["checksum"] in (deployment, plan.get("next_deployment"))
 
 
-def waiting_request():
+def review_request():
     jobs = list(image_requests())
     if not jobs:
         return None
@@ -2012,36 +2012,54 @@ def waiting_request():
     jobs.sort(key=lambda job: not on_selected_boot(boot, job[2], job[3]))
     for entry, program, deployment, plan in jobs:
         wait = plan.get("wait_update")
+        kind = "waiting"
         if wait:
             if wait.get("osname") != boot["osname"]:
                 continue
+            identity = image_identity(boot)
+            if wait != identity:
+                try:
+                    if image_supports_kms(boot, plan):
+                        kind = "ready"
+                except (OSError, ValueError, RuntimeError, KeyError):
+                    pass  # Missing or unverifiable replacement. The request can still be cancelled.
+            if kind == "waiting" and plan.get("finish_in_terminal") == identity and plan["headless"]:
+                kind = "headless"
         elif (not on_selected_boot(boot, deployment, plan) or plan.get("wait_boot") or plan.get("wait_manager")
               or image_supports_kms(boot, plan)):
             continue
         # A second Apply may replace even a byte-identical request. Bind the
         # confirmation to the exact entry and helper that the player reviewed.
-        token = hashlib.sha256()
+        token = hashlib.sha256(str((kind, boot["checksum"], boot.get("live-replaced"))).encode())
         for path in (entry, program):
             info = path.stat()
             token.update(str((path, info.st_dev, info.st_ino, info.st_ctime_ns)).encode())
-        return token.hexdigest(), entry, program, deployment, plan
+        return token.hexdigest(), entry, program, deployment, plan, kind
     return None
 
 
 def control_kms_request():
+    global desktop, helper
     if mode == "review-kms":
-        request = waiting_request()
+        request = review_request()
         if request:
-            print(request[0], request[3][:12])
+            kind = "ready-both" if request[5] == "ready" and request[4]["headless"] else request[5]
+            print(request[0], request[3][:12], kind)
         return
     # The original installer creates this lock before arming a job. Reviewing
     # a fresh account or cancelling an already-finished job creates no files.
     with (user_state / "finish.lock").open("r") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        request = waiting_request()
+        request = review_request()
         if not request or request[0] != target:
             raise RuntimeError("The saved KMS request changed. Review it again.")
-        _, entry, program, deployment, plan = request
+        _, entry, program, deployment, plan, kind = request
+        if mode == "finish-kms":
+            if kind not in ("ready", "headless"):
+                raise RuntimeError("The saved KMS request is still waiting for a compatible update.")
+            desktop, helper = entry, program
+            finish(deployment, plan)
+            return
         if plan["headless"] and not plan.get("headless_done"):
             remaining = {key: plan[key] for key in ("account", "uid", "headless", "next_deployment") if key in plan}
             remaining["kms"] = False
@@ -2056,24 +2074,43 @@ def refresh_image_request(deployment):
     # An old menu left its own Python program in the user's home. A normal
     # confirmed Host rerun upgrades that exact continuation, even without a
     # new KMS selection. Never run its account options on the plain Apply.
-    for entry, program, previous, saved in image_requests():
-        if deployment not in (previous, saved.get("next_deployment")):
+    jobs = list(image_requests())
+    if not jobs:
+        return
+    _, boot = image_state()
+    for entry, program, previous, saved in jobs:
+        selected_boot = on_selected_boot(boot, previous, saved)
+        if not selected_boot and deployment not in (previous, saved.get("next_deployment")):
             continue
         source = Path(__file__).read_bytes()
         if program.read_bytes() != source:
             atomic_write(program, source, 0o700)
-        if mode == "now" and not saved.get("wait_update") and not saved.get("wait_boot") and not saved.get("wait_manager"):
-            _, boot = image_state()
-            if on_selected_boot(boot, previous, saved) and not image_supports_kms(boot, saved):
-                saved["wait_update"] = image_identity(boot)
-                atomic_write(entry, entry_bytes(previous, saved, program), 0o600)
+        if selected_boot and not any(saved.get(key) for key in ("wait_update", "wait_boot", "wait_manager")):
+            try:
+                if image_supports_kms(boot, saved):
+                    continue
+            except (OSError, ValueError, RuntimeError, KeyError):
+                # The refreshed helper will verify the pair on login. An
+                # incomplete KMS pair must not block regular Host Apply.
+                continue
+            saved["wait_update"] = image_identity(boot)
+            atomic_write(entry, entry_bytes(previous, saved, program), 0o600)
+
+
+class SetupCommandFailed(RuntimeError):
+    pass
 
 
 def admin_setup(*options):
+    # Plasma may provide graphical authentication to its autostart service
+    # even without a controlling terminal. Preserve that sign-in prompt.
     sudo = ["sudo"] if interactive else ["sudo", "-n"]
     # sudo reads its password from the controlling terminal, including under curl | sh.
     # Only elevate the package's absolute entry point, never this saved login program.
-    return run(*sudo, "-H", POLARIS, "--setup-host", *options).stdout
+    result = run(*sudo, "-H", POLARIS, "--setup-host", *options, check=False)
+    if result.returncode:
+        raise SetupCommandFailed(result.stdout.strip() or f"Host setup exited with status {result.returncode}.")
+    return result.stdout
 
 
 def setup_input():
@@ -2455,6 +2492,7 @@ def finish(deployment, plan):
     image_kms = not mutable and plan.get("kms")
     wait = plan.get("wait_update")
     parked_plan = None
+    recovering = False
     if deployment != "desktop" and not mutable and (mode == "login" or image_kms):
         deployments, boot = image_state()
         if wait and wait["osname"] != boot["osname"]:
@@ -2482,23 +2520,27 @@ def finish(deployment, plan):
             check_mutable_boot(deployment)
     if image_kms:
         identity = image_identity(boot)
+        if mode == "login" and plan.get("finish_in_terminal") == identity:
+            print("Open Host review in the installer to finish the saved request.")
+            return
         if wait and not on_selected_boot(boot, deployment, plan):
             # Another deployment can have its own approved login job. Let
             # that job finish before carrying an older request onto its boot.
             if any(entry != desktop and on_selected_boot(boot, other, saved)
                    for entry, _, other, saved in image_requests()):
                 return
-        if wait != identity:
-            if image_supports_kms(boot, plan):
-                if wait:
-                    del plan["wait_update"]
-                    plan.pop("headless_done", None)
-                    plan["next_deployment"] = boot["checksum"]
-                    queue_for_login(deployment, plan)
-            else:
+        blocked = wait == identity
+        if not blocked:
+            blocked = not image_supports_kms(boot, plan)
+            if blocked:
                 plan["wait_update"] = identity
                 queue_for_login(deployment, plan)
-        if plan.get("wait_update"):
+            elif wait:
+                # Keep the request discoverable until the packaged setup has
+                # succeeded. A Plasma autostart unit often has no password TTY.
+                plan["next_deployment"] = boot["checksum"]
+                recovering = True
+        if blocked:
             print(f"KMS capture: {WAITING}.")
             if not plan["headless"] or plan.get("headless_done"):
                 return
@@ -2510,7 +2552,21 @@ def finish(deployment, plan):
     else:
         check_packages(deployment, plan)
     if plan:
-        details = apply_options(deployment, plan)
+        try:
+            details = apply_options(deployment, plan)
+        except SetupCommandFailed as error:
+            if mode != "login" or not (recovering or parked_plan):
+                raise
+            saved = parked_plan or plan
+            saved["finish_in_terminal"] = identity
+            queue_for_login(deployment, saved)
+            append_log(f"{error}\n")
+            print(f"{error}\nOpen Host review in the installer to finish the saved request.")
+            return
+        if recovering:
+            for key in ("wait_update", "finish_in_terminal", "headless_done"):
+                plan.pop(key, None)
+            queue_for_login(deployment, plan)
     else:
         details = setup_input()
         append_log(details)
@@ -2533,16 +2589,19 @@ def finish(deployment, plan):
             return
         raise RuntimeError(reload.stdout.strip() or "The desktop service manager is unavailable.")
     if plan:
-        if activate_options(deployment, plan, mutable, details) and parked_plan:
-            parked_plan["headless_done"] = True
-            queue_for_login(deployment, parked_plan)
+        if activate_options(deployment, plan, mutable, details) and not plan["kms"] and plan["headless"]:
+            previous, saved = queued_job()
+            if saved.get("wait_update") and deployment in (previous, saved.get("next_deployment")):
+                saved["headless_done"] = True
+                saved.pop("finish_in_terminal", None)
+                atomic_write(desktop, entry_bytes(previous, saved, helper), 0o600)
     else:
         start_desktop(deployment, plan)
 
 
 def main():
     global target, log_path
-    if mode in ("review-kms", "cancel-kms"):
+    if mode in ("review-kms", "cancel-kms", "finish-kms"):
         control_kms_request()
         return
     if mode == "console-target":
@@ -3266,10 +3325,21 @@ interactive_review() {
     if [ "$operation" = install ] && has_host && [ "$manager" = rpm-ostree ] && [ -z "$host_options_reason" ]; then
       reviewed_kms="$(kms_request review-kms 2>/dev/null)" || reviewed_kms=''
       if [ -n "$reviewed_kms" ]; then
-        say '  KMS capture: Waiting for a compatible Polaris update.'
+        request_info=${reviewed_kms#* }
+        request_image=${request_info% *}
+        request_kind=${request_info##* }
+        case "$request_kind" in
+          ready) say '  Compatible update installed. Finish your saved KMS request.' ;;
+          ready-both) say '  Compatible update installed. Finish KMS capture and startup before sign-in.' ;;
+          *) say '  KMS capture: Waiting for a compatible Polaris update.' ;;
+        esac
         review_rows=0
         set -- 'x|Cancel request' "$@"
         options="x = Cancel request, $options"
+        case "$request_kind" in
+          ready|ready-both) set -- 'f|Finish request' "$@"; options="f = Finish request, $options" ;;
+          headless) set -- 'f|Finish startup before sign-in' "$@"; options="f = Finish startup before sign-in, $options" ;;
+        esac
       fi
     fi
     if [ "$valid" -eq 1 ] && [ "$operation" = install ] && [ "$role" = client ]; then default_focus=a; fi
@@ -3314,9 +3384,14 @@ interactive_review() {
           fi
           details_open=1 ;;
         o|O) if [ "$operation" = install ] && has_host && [ -z "$host_options_reason" ]; then host_options; break; fi ;;
+        f|F)
+          [ -n "$reviewed_kms" ] || continue
+          case "$request_kind" in ready|ready-both|headless) ;; *) continue ;; esac
+          if finish_ostree_host finish-kms "${reviewed_kms%% *}"; then exit 0; fi
+          break ;;
         x|X)
           [ -n "$reviewed_kms" ] || continue
-          say "Cancel the saved KMS request for deployment ${reviewed_kms#* }?"
+          say "Cancel the saved KMS request for deployment $request_image?"
           action_answer 'KMS request [k = Keep request, x = Cancel request]:' k \
             'k|Keep request' 'x|Cancel request' || cancel
           if [ "$choice" = x ] || [ "$choice" = X ]; then

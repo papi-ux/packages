@@ -261,6 +261,74 @@ class RoleInstaller(unittest.TestCase):
         self.assertNotIn("Start Polaris before sign-in. Keep account services", view)
         self.no_changes()
 
+    def waiting_kms_job(self):
+        # Exercise the real review, lock and entry writer in a private account,
+        # including when the fixture suite itself runs in a root CI container.
+        self.change(ostree=True, packages={**ORIGINAL["packages"], "polaris": "1.5.0-1", "polaris-kms": "1.5.0-1"})
+        self.command_python.unlink()
+        self.command_python.write_text(f"""#!{sys.executable}
+import os, sys
+from types import SimpleNamespace
+from unittest.mock import patch
+if sys.argv[1:3] == ['-I', '-'] and sys.argv[3] in ('review-kms', 'cancel-kms'):
+    sys.argv = sys.argv[2:]
+    with patch('os.geteuid', return_value=1000), patch('pwd.getpwuid', return_value=SimpleNamespace(pw_name='player')):
+        exec(compile(sys.stdin.read(), '<stdin>', 'exec'), {{'__name__': '__main__', '__file__': '<stdin>'}})
+else:
+    os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
+""")
+        self.command_python.chmod(0o755)
+        deployment = "b" * 64
+        state = self.case / "home/.local/state/polaris-installer"
+        state.mkdir(parents=True)
+        (state / "finish.lock").touch()
+        helper = state / "finish-host.py"
+        source = SOURCE.read_text().split("<<'POLARIS_FINISH'\n", 1)[1].split("\nPOLARIS_FINISH\n", 1)[0]
+        helper.write_text(source + "\n")
+        helper.chmod(0o700)
+        job = self.case / "config/autostart/com.papiux.PolarisInstaller.desktop"
+        job.parent.mkdir()
+        plan = dict(uid=1000, account="player", kms=True, headless=False,
+                    wait_update={"osname": "default", "checksum": deployment})
+        job.write_text("[Desktop Entry]\nType=Application\nName=Finish Polaris Setup\n"
+                       f'Exec=/usr/bin/python3 -I "{helper}" login {deployment} 1\n'
+                       f"Terminal=true\nX-Polaris-Installer=true\nX-Polaris-Deployment={deployment}\n"
+                       f"X-Polaris-Setup={json.dumps(plan, separators=(',', ':'))}\n")
+        job.chmod(0o600)
+        return job, helper
+
+    def test_piped_host_review_keeps_or_cancels_the_saved_kms_request_using_arrows(self):
+        job, helper = self.waiting_kms_job()
+        before = [p.read_bytes() for p in (job, helper)]
+        self.env.update(TERM="xterm-256color", LC_ALL="C.UTF-8")
+        pipe = [INSTALL_SH, "-c", '/bin/cat "$1" | "$2"', "installer", str(SOURCE), INSTALL_SH]
+        down, enter = "\x1b[B", "\n"
+        # Host review focuses Host options. Cancel request follows it. The
+        # second panel defaults to Keep. Quit after returning to the review.
+        view = self.terminal([(CHOOSER, enter + down + enter + enter + "q\n")], argv=pipe, size=(80, 24))
+        self.assertIn("Waiting for a compatible Polaris update", view)
+        self.assertIn("Keep request", view)
+        self.assertEqual([p.read_bytes() for p in (job, helper)], before)
+        self.no_changes()
+        view = self.terminal([(CHOOSER, enter + down + enter + down + enter)], argv=pipe, size=(80, 24))
+        self.assertIn("Saved KMS request cancelled.", view)
+        self.assertFalse(job.exists() or helper.exists())
+        self.no_changes()
+
+    def test_cancel_confirmation_keeps_a_concurrently_replaced_login_request(self):
+        job, helper = self.waiting_kms_job()
+        before = job.read_bytes()
+        def replace_request():
+            new = job.with_suffix(".new")
+            new.write_bytes(before)
+            new.replace(job)
+        view = self.terminal([(CHOOSER, "\n"), (REVIEW, "x\n"), ("KMS request [", "x\n", replace_request),
+                              (REVIEW, "q\n")], args=["--plain"])
+        self.assertIn("request changed", view)
+        self.assertEqual(job.read_bytes(), before)
+        self.assertTrue(helper.exists())
+        self.no_changes()
+
     def test_piped_arrow_keys_reach_both_desktop_finish_actions(self):
         self.finish_desktop(ready=True)
         self.env.update(TERM="xterm-256color", LC_ALL="C.UTF-8")

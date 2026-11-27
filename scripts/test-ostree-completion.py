@@ -319,6 +319,47 @@ class DesktopSetup(unittest.TestCase):
         self.assertEqual(self.job.read_bytes(), original)
         self.assertFalse(any(c[0] == "sudo" for c in self.calls))
 
+    def test_compatible_plasma_login_without_a_password_terminal_can_finish_from_review(self):
+        self.fixed_userdb = False
+        self.invoke("now", A, options=("1", "0"))
+        self.booted, self.fixed_userdb, self.denied = B, True, True
+        token, _, state = self.invoke("review-kms").split()
+        self.assertEqual(state, "ready")
+        self.assertIn("Open Host review", self.invoke("login", A, program=self.helper))
+        self.assertIn("local authentication required", (self.helper.parent / "finish.log").read_text())
+        self.assertFalse(self.drop.exists() or self.park.exists())
+        self.calls.clear()
+        self.invoke("login", A, program=self.helper)
+        self.assertEqual(self.calls, [["rpm-ostree", "status", "--json"]])
+        with self.assertRaisesRegex(SystemExit, "request changed"):
+            self.invoke("finish-kms", token)
+        token, _, state = self.invoke("review-kms").split()
+        self.assertEqual(state, "ready")
+        self.denied = False
+        self.assertIn("running with the DRM/KMS helper", self.invoke("finish-kms", token))
+        self.assertEqual([c for c in self.calls if c[0] == "sudo"],
+                         [["sudo", "-H", sys.executable, "--setup-host", "--enable-kms"]])
+        self.assertFalse(self.job.exists())
+
+    def test_independent_startup_can_finish_in_the_terminal_while_kms_waits(self):
+        self.fixed_userdb = False
+        self.invoke("after-reboot", A, options=("1", "1"))
+        self.denied = True
+        self.assertIn("Open Host review", self.invoke("login", A, program=self.helper))
+        self.denied = False
+        self.calls.clear()
+        self.invoke("login", A, program=self.helper)
+        self.assertEqual(self.calls, [["rpm-ostree", "status", "--json"]])
+        token, _, state = self.invoke("review-kms").split()
+        self.assertEqual(state, "headless")
+        self.assertIn("start before sign-in", self.invoke("finish-kms", token))
+        self.assertFalse(self.drop.exists() or self.park.exists())
+        self.assertTrue(self.linger and self.want.samefile(self.unit))
+        self.calls.clear()
+        self.invoke("login", A, program=self.helper)
+        self.assertEqual(self.calls, [["rpm-ostree", "status", "--json"]])
+        self.assertEqual(self.invoke("review-kms").split()[-1], "waiting")
+
     def test_native_exit_zero_is_insufficient_for_each_option(self):
         self.apply_native = False
         for options, error in ((("1", "0"), "verifiable active or pending"),
