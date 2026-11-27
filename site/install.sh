@@ -1327,6 +1327,9 @@ if [ -z "$host_reason" ]; then
   for tool in ${SUDO:+sudo} $host_tools; do
     command -v "$tool" >/dev/null 2>&1 || host_reason="$tool is unavailable for this host operation."
   done
+  if [ -z "$host_reason" ] && [ "$manager" = rpm-ostree ] && [ "$operation" = install ] && ! command -v python3 >/dev/null 2>&1; then
+    host_reason='Python 3 is required to check the rpm-ostree deployment before installing Polaris.'
+  fi
 fi
 
 nova_reason=''

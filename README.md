@@ -161,8 +161,9 @@ A dry run only reads local state and prints the plan.
 including compatible rpm-ostree deployments, and Arch/CachyOS. Arch installation
 includes a full system upgrade. On rpm-ostree hosts, the installer preserves
 an update already staged for the next boot and adds Polaris to that deployment
-if needed. To remove Polaris while an update is pending, boot into that
-deployment first.
+if needed. The installer uses Python 3 to check the deployment before you
+apply the installation. A stock Fedora CoreOS image needs this prerequisite.
+To remove Polaris while an update is pending, boot into that deployment first.
 
 On Bazzite, choose **Stream games from this PC** and **Apply**. For a compatible
 first install, the installer activates the package on the current boot, checks
