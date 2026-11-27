@@ -1793,6 +1793,13 @@ UNIT = "polaris.service"
 MARKER = "X-Polaris-Installer=true"
 DEPLOYMENT = "X-Polaris-Deployment="
 PLAN = "X-Polaris-Setup="
+# Earlier guided menus wrote the same entry format without a helper digest.
+LEGACY_IMAGE_HELPERS = {
+    "5de9939c0ba83491a3542cf2d5174b6bc0803c92b54341f8e77d6d300612df0b",
+    "6159cea74ba2a2eebd37bd3f5ee2936f5147b0dd55b72941cadd72a0e5ea95e9",
+    "bbe548641b5a5132aa4cbd04093b9ff96fd71cb21d7cb5224ec29c63c7310734",
+}
+HELPER_HASH = "X-Polaris-Helper-SHA256="
 BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
 WAITING = "Waiting for a compatible Polaris update"
 mode, target, guided = sys.argv[1:4]
@@ -1868,11 +1875,12 @@ def desktop_exec(deployment, program):
 
 def queued_job(entry=None, program=None):
     entry = entry or desktop
+    program = program or helper
     if not entry.is_symlink() and entry.is_file():
         lines = entry.read_text().splitlines()
         if MARKER in lines:
             deployment = next((line[len(DEPLOYMENT):] for line in lines if line.startswith(DEPLOYMENT)), None)
-            if not deployment or [line for line in lines if line.startswith("Exec=")] != [desktop_exec(deployment, program or helper)]:
+            if not deployment or [line for line in lines if line.startswith("Exec=")] != [desktop_exec(deployment, program)]:
                 return None, {}
             data = next((line[len(PLAN):] for line in lines if line.startswith(PLAN)), "{}")
             plan = json.loads(data)
@@ -1880,6 +1888,13 @@ def queued_job(entry=None, program=None):
                 raise ValueError("The saved Polaris host options could not be read.")
             if plan and (plan.get("uid") != uid or plan.get("account") != pwd.getpwuid(uid).pw_name):
                 raise RuntimeError("These host options belong to a different account.")
+            for key in ("wait_update", "finish_in_terminal"):
+                if key in plan and not valid_image_identity(plan[key]):
+                    raise ValueError("Could not verify the deployment saved for this KMS request.")
+            if plan.get("kms") and re.fullmatch(r"[0-9a-f]{64}", deployment):
+                bound = any(line.startswith(HELPER_HASH) for line in lines)
+                if not owned_image_request(entry, program, deployment, plan, bound):
+                    return None, {}
             return deployment, plan
     return None, {}
 
@@ -1914,11 +1929,28 @@ def select_job(deployment, plan):
         desktop, helper = other_entry, other_helper
 
 
-def entry_bytes(deployment, plan, program):
-    return ("[Desktop Entry]\nType=Application\nName=Finish Polaris Setup\n"
+def entry_bytes(deployment, plan, program, bind_helper=True):
+    text = ("[Desktop Entry]\nType=Application\nName=Finish Polaris Setup\n"
             f"{desktop_exec(deployment, program)}\n"
             f"Terminal=true\n{MARKER}\n{DEPLOYMENT}{deployment}\n"
-            f"{PLAN}{json.dumps(plan, separators=(',', ':'))}\n").encode()
+            f"{PLAN}{json.dumps(plan, separators=(',', ':'))}\n")
+    if bind_helper and plan.get("kms") and re.fullmatch(r"[0-9a-f]{64}", deployment):
+        text += f"{HELPER_HASH}{hashlib.sha256(program.read_bytes()).hexdigest()}\n"
+    return text.encode()
+
+
+def owned_image_request(entry, program, deployment, plan, bound):
+    fields = {"kms", "headless", "account", "uid", "next_deployment", "wait_update",
+              "wait_manager", "wait_boot", "headless_done", "finish_in_terminal"}
+    if plan["kms"] is not True or type(plan.get("headless")) is not bool or set(plan) - fields:
+        return False
+    if "headless_done" in plan and (plan["headless_done"] is not True or not plan["headless"]):
+        return False
+    if entry.stat().st_uid != os.getuid() or not our_helper(program) or program.stat().st_uid != os.getuid():
+        return False
+    if not bound and hashlib.sha256(program.read_bytes()).hexdigest() not in LEGACY_IMAGE_HELPERS:
+        return False
+    return entry.read_bytes() == entry_bytes(deployment, plan, program, bind_helper=bound)
 
 
 def queue_for_login(deployment, plan):
@@ -1927,6 +1959,10 @@ def queue_for_login(deployment, plan):
         raise RuntimeError(f"A different desktop entry already exists at {desktop}.")
     if os.path.lexists(helper) and not our_helper():
         raise RuntimeError(f"A different file already exists at {helper}.")
+    if not previous and helper.exists() and plan.get("kms") and re.fullmatch(r"[0-9a-f]{64}", deployment):
+        orphan = helper.read_bytes()
+        if orphan != Path(__file__).read_bytes() and hashlib.sha256(orphan).hexdigest() not in LEGACY_IMAGE_HELPERS:
+            raise RuntimeError(f"A different file already exists at {helper}.")
     if saved and not plan:
         # Plain desktop setup is already part of the pinned image job. Even if
         # today's shell has no user bus, keep its deployment and option bits.
@@ -1953,11 +1989,7 @@ def image_requests():
             deployment, plan = queued_job(entry, program)
             if (not deployment or not re.fullmatch(r"[0-9a-f]{64}", deployment)
                     or (suffix and suffix != "-" + deployment)
-                    or plan.get("kms") is not True or type(plan.get("headless")) is not bool
-                    or set(plan) - {"kms", "headless", "account", "uid", "next_deployment", "wait_update",
-                                    "wait_manager", "wait_boot", "headless_done", "finish_in_terminal"}
-                    or entry.stat().st_uid != os.getuid() or program.lstat().st_uid != os.getuid()
-                    or entry.read_bytes() != entry_bytes(deployment, plan, program) or not our_helper(program)):
+                    or not plan.get("kms")):
                 continue
             yield entry, program, deployment, plan
         except (OSError, RuntimeError, ValueError):
@@ -1974,12 +2006,17 @@ def image_state():
     return deployments, boot
 
 
+def valid_image_identity(value):
+    return (isinstance(value, dict) and set(value) == {"osname", "checksum"}
+            and isinstance(value["osname"], str) and value["osname"]
+            and isinstance(value["checksum"], str) and re.fullmatch(r"[0-9a-f]{64}", value["checksum"]))
+
+
 def image_identity(boot):
-    commit = boot.get("live-replaced") or boot["checksum"]
-    if (not isinstance(boot["osname"], str) or not boot["osname"] or boot["unlocked"] != "none"
-            or not re.fullmatch(r"[0-9a-f]{64}", commit)):
+    identity = {"osname": boot["osname"], "checksum": boot.get("live-replaced") or boot["checksum"]}
+    if boot["unlocked"] != "none" or not valid_image_identity(identity):
         raise RuntimeError("Could not verify the immutable deployment for KMS setup.")
-    return {"osname": boot["osname"], "checksum": commit}
+    return identity
 
 
 def image_supports_kms(boot, plan):
@@ -2025,9 +2062,12 @@ def review_request():
                     pass  # Missing or unverifiable replacement. The request can still be cancelled.
             if kind == "waiting" and plan.get("finish_in_terminal") == identity and plan["headless"]:
                 kind = "headless"
-        elif (not on_selected_boot(boot, deployment, plan) or plan.get("wait_boot") or plan.get("wait_manager")
-              or image_supports_kms(boot, plan)):
+        elif not on_selected_boot(boot, deployment, plan) or plan.get("wait_boot") or plan.get("wait_manager"):
             continue
+        elif image_supports_kms(boot, plan):
+            # A shipped job may already be on its reviewed, compatible boot
+            # when the earlier sign-in could not authorize native setup.
+            kind = "ready"
         # A second Apply may replace even a byte-identical request. Bind the
         # confirmation to the exact entry and helper that the player reviewed.
         token = hashlib.sha256(str((kind, boot["checksum"], boot.get("live-replaced"))).encode())
@@ -2082,9 +2122,11 @@ def refresh_image_request(deployment):
         selected_boot = on_selected_boot(boot, previous, saved)
         if not selected_boot and deployment not in (previous, saved.get("next_deployment")):
             continue
-        source = Path(__file__).read_bytes()
-        if program.read_bytes() != source:
-            atomic_write(program, source, 0o700)
+        # Upgrade only the earlier menu's own file. An already-bound helper
+        # can be newer than the installer currently in the terminal.
+        if hashlib.sha256(program.read_bytes()).hexdigest() in LEGACY_IMAGE_HELPERS:
+            atomic_write(program, Path(__file__).read_bytes(), 0o700)
+            atomic_write(entry, entry_bytes(previous, saved, program), 0o600)
         if selected_boot and not any(saved.get(key) for key in ("wait_update", "wait_boot", "wait_manager")):
             try:
                 if image_supports_kms(boot, saved):
@@ -2489,6 +2531,8 @@ def check_packages(deployment, plan):
 
 def finish(deployment, plan):
     mutable = deployment in ("dnf", "pacman")
+    if deployment == "desktop" and plan:
+        raise ValueError("Saved host options require a package manager or deployment.")
     image_kms = not mutable and plan.get("kms")
     wait = plan.get("wait_update")
     parked_plan = None
@@ -2555,7 +2599,7 @@ def finish(deployment, plan):
         try:
             details = apply_options(deployment, plan)
         except SetupCommandFailed as error:
-            if mode != "login" or not (recovering or parked_plan):
+            if mode != "login" or not image_kms:
                 raise
             saved = parked_plan or plan
             saved["finish_in_terminal"] = identity
@@ -2563,7 +2607,7 @@ def finish(deployment, plan):
             append_log(f"{error}\n")
             print(f"{error}\nOpen Host review in the installer to finish the saved request.")
             return
-        if recovering:
+        if recovering or (image_kms and not parked_plan and "finish_in_terminal" in plan):
             for key in ("wait_update", "finish_in_terminal", "headless_done"):
                 plan.pop(key, None)
             queue_for_login(deployment, plan)
@@ -2637,6 +2681,8 @@ def main():
             plan = {}
             if mode == "login":
                 select_job(target, {})
+                if Path(__file__) != helper:
+                    return
                 saved_target, plan = queued_job()
                 if saved_target != target:
                     return
@@ -3329,8 +3375,8 @@ interactive_review() {
         request_image=${request_info% *}
         request_kind=${request_info##* }
         case "$request_kind" in
-          ready) say '  Compatible update installed. Finish your saved KMS request.' ;;
-          ready-both) say '  Compatible update installed. Finish KMS capture and startup before sign-in.' ;;
+          ready) say '  KMS capture is ready. Choose Finish request to apply it.' ;;
+          ready-both) say '  Finish your saved request for KMS capture and startup before sign-in.' ;;
           *) say '  KMS capture: Waiting for a compatible Polaris update.' ;;
         esac
         review_rows=0

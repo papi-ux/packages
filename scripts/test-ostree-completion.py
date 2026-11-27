@@ -2,6 +2,7 @@
 import builtins
 import contextlib
 import errno
+import hashlib
 import io
 import json
 import os
@@ -51,6 +52,11 @@ class DesktopSetup(unittest.TestCase):
         program = program.replace('Path("/usr/lib/systemd/user")', f"Path({str(self.unit.parent)!r})")
         program = program.replace('Path(f"/usr/lib/modules/{release}")', f"Path({str(self.modules)!r})")
         program = program.replace('Path("/sys/module/nvidia/version")', f"Path({str(self.nvidia)!r})")
+        # Model the previously shipped helper's identity without duplicating
+        # its full source in the fixture repository.
+        self.legacy_program = b'MARKER = "X-Polaris-Installer=true"\n# previous guided installer\n'
+        previous = hashlib.sha256(self.legacy_program).hexdigest()
+        program = program.replace("LEGACY_IMAGE_HELPERS = {", "LEGACY_IMAGE_HELPERS = {" + repr(previous) + ",")
         self.program.write_text(program.replace('Path("/proc/sys/kernel/random/boot_id")', f"Path({str(self.boot_id)!r})"))
         self.calls = []
         self.serving = False
@@ -359,6 +365,62 @@ class DesktopSetup(unittest.TestCase):
         self.invoke("login", A, program=self.helper)
         self.assertEqual(self.calls, [["rpm-ostree", "status", "--json"]])
         self.assertEqual(self.invoke("review-kms").split()[-1], "waiting")
+
+    def test_plain_rerun_upgrades_a_shipped_request_even_with_an_unrelated_stage(self):
+        self.fixed_userdb = False
+        self.invoke("after-reboot", A, options=("1", "0"))
+        # The shipped entry uses these same fields but embeds the older program.
+        self.job.write_bytes(b"".join(line for line in self.job.read_bytes().splitlines(keepends=True)
+                                      if not line.startswith(b"X-Polaris-Helper-SHA256=")))
+        self.helper.write_bytes(self.legacy_program)
+        original = self.job.read_bytes(), self.helper.read_bytes()
+        self.assertEqual(self.invoke("review-kms").split()[-1], "waiting")
+        self.assertEqual((self.job.read_bytes(), self.helper.read_bytes()), original)
+        self.staged = B
+        self.invoke("after-reboot", B)
+        self.assertEqual(self.program.read_bytes(), self.helper.read_bytes())
+        self.assertIn('"wait_update":', self.job.read_text())
+        next_job = self.job.with_name(f"com.papiux.PolarisInstaller-{B}.desktop")
+        new_plan = next_job.read_bytes()
+        self.calls.clear()
+        self.invoke("login", A, program=self.helper)
+        self.assertEqual(self.calls, [["rpm-ostree", "status", "--json"]])
+        self.invoke("cancel-kms", self.invoke("review-kms").split()[0])
+        self.assertEqual(next_job.read_bytes(), new_plan)
+        self.assertTrue(self.helper.with_name(f"finish-host-{B}.py").exists())
+        self.assertFalse(self.job.exists() or self.helper.exists())
+
+    def test_legacy_request_already_on_its_compatible_boot_can_finish_without_reselecting_options(self):
+        self.invoke("after-reboot", A, options=("1", "0"))
+        token, _, state = self.invoke("review-kms").split()
+        self.assertEqual(state, "ready")
+        self.assertFalse(any(c[0] == "sudo" for c in self.calls))
+        self.assertIn("running with the DRM/KMS helper", self.invoke("finish-kms", token))
+        self.assertFalse(self.job.exists())
+
+    def test_cancel_ignores_foreign_jobs_helpers_and_other_accounts(self):
+        self.fixed_userdb = False
+        self.invoke("now", A, options=("1", "0"))
+        original, helper = self.job.read_bytes(), self.helper.read_bytes()
+        token = self.invoke("review-kms").split()[0]
+        self.assertEqual(self.invoke("review-kms", uid=1001), "")
+        with self.assertRaisesRegex(SystemExit, "request changed"):
+            self.invoke("cancel-kms", token, uid=1001)
+        self.assertEqual(self.job.read_bytes(), original)
+        for data in (original + b"Hidden=true\n", original.replace(b'"kms":true', b'"kms":true,"future":1'),
+                     original.replace(b"Exec=/usr/bin/python3", b"Exec=/usr/bin/other")):
+            self.job.write_bytes(data)
+            self.assertEqual(self.invoke("review-kms"), "")
+            with self.assertRaisesRegex(SystemExit, "request changed"):
+                self.invoke("cancel-kms", token)
+            self.assertEqual((self.job.read_bytes(), self.helper.read_bytes()), (data, helper))
+        self.job.write_bytes(original)
+        self.helper.write_bytes(helper + b"\n# Locally maintained helper\n")
+        self.assertEqual(self.invoke("review-kms"), "")
+        self.helper.unlink()
+        self.helper.symlink_to(self.program)
+        self.assertEqual(self.invoke("review-kms"), "")
+        self.assertTrue(self.helper.is_symlink())
 
     def test_native_exit_zero_is_insufficient_for_each_option(self):
         self.apply_native = False

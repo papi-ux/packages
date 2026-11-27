@@ -268,12 +268,16 @@ class RoleInstaller(unittest.TestCase):
         self.command_python.unlink()
         self.command_python.write_text(f"""#!{sys.executable}
 import os, sys
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 if sys.argv[1:3] == ['-I', '-'] and sys.argv[3] in ('review-kms', 'cancel-kms'):
     sys.argv = sys.argv[2:]
     with patch('os.geteuid', return_value=1000), patch('pwd.getpwuid', return_value=SimpleNamespace(pw_name='player')):
-        exec(compile(sys.stdin.read(), '<stdin>', 'exec'), {{'__name__': '__main__', '__file__': '<stdin>'}})
+        code = sys.stdin.read().replace('POLARIS = "/usr/bin/polaris"', 'POLARIS = "polaris"')
+        exec(compile(code, '<stdin>', 'exec'), {{'__name__': '__main__', '__file__': '<stdin>'}})
+elif sys.argv[3:4] == ['finish-kms']:
+    Path(os.environ['FIXTURE'], 'finish-request-token').write_text(sys.argv[4])
 else:
     os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
 """)
@@ -293,7 +297,8 @@ else:
         job.write_text("[Desktop Entry]\nType=Application\nName=Finish Polaris Setup\n"
                        f'Exec=/usr/bin/python3 -I "{helper}" login {deployment} 1\n'
                        f"Terminal=true\nX-Polaris-Installer=true\nX-Polaris-Deployment={deployment}\n"
-                       f"X-Polaris-Setup={json.dumps(plan, separators=(',', ':'))}\n")
+                       f"X-Polaris-Setup={json.dumps(plan, separators=(',', ':'))}\n"
+                       f"X-Polaris-Helper-SHA256={hashlib.sha256(helper.read_bytes()).hexdigest()}\n")
         job.chmod(0o600)
         return job, helper
 
@@ -327,6 +332,18 @@ else:
         self.assertIn("request changed", view)
         self.assertEqual(job.read_bytes(), before)
         self.assertTrue(helper.exists())
+        self.no_changes()
+
+    def test_compatible_update_offers_the_saved_request_in_the_normal_host_menu(self):
+        self.waiting_kms_job()
+        self.change(boot_fields={"checksum": "c" * 64}, image_userdb=True)
+        self.env.update(TERM="xterm-256color", LC_ALL="C.UTF-8")
+        # The completion suite drives the native setup after this handoff.
+        view = self.terminal([(CHOOSER, "\n\x1b[B\n")], size=(80, 24))
+        self.assertIn("KMS capture is ready", view)
+        self.assertIn("Finish request", view)
+        self.assertNotIn("Waiting for a compatible Polaris update", view)
+        self.assertRegex((self.case / "finish-request-token").read_text(), r"^[0-9a-f]{64}$")
         self.no_changes()
 
     def test_piped_arrow_keys_reach_both_desktop_finish_actions(self):

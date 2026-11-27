@@ -129,8 +129,8 @@ elif tool == "rpmkeys":
         reject()
 elif tool == "rpm":
     packages = state["packages"]
-    if args == ["-q", "--qf", "%{NAME} %{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}\\n",
-                "polaris.x86_64", "polaris-kms.x86_64"]:
+    if (args[:3] == ["-q", "--qf", "%{NAME} %{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}\\n"]
+            and args[3:] in (["polaris.x86_64", "polaris-kms.x86_64"], ["polaris", "polaris-kms"])):
         for name in ("polaris", "polaris-kms"):
             if name not in packages:
                 sys.exit(1)
@@ -170,6 +170,9 @@ elif tool == "install":
     if args[-1] not in ("/etc/pki/rpm-gpg/RPM-GPG-KEY-polaris", "/etc/yum.repos.d/polaris.repo"):
         reject()
     shutil.copyfile(inside(args[-2], owned_tmp), root / Path(args[-1]).name)
+elif tool == "polaris" and args == ["--setup-host", "--help"]:
+    if state.get("image_userdb"):
+        print("on rpm-ostree hosts through systemd's userdb")
 elif tool == "polaris" and args == ["--setup-host"]:
     effect()
     print("Linux host setup complete.")
@@ -184,9 +187,10 @@ elif tool == "rpm-ostree":
             sys.exit(state["ostree_status"])
         rows = ([staged] if staged else []) + [boot]
         print(json.dumps(state.get("status_json", {"deployments": rows, "transaction": None})))
-    elif staged and args == ["db", "list", staged["checksum"]]:
-        print("ostree commit:", staged["checksum"])
-        for name, evr in state["pending_packages"].items():
+    elif args == ["db", "list", boot["checksum"]] or (staged and args == ["db", "list", staged["checksum"]]):
+        print("ostree commit:", args[2])
+        packages = state["packages"] if args[2] == boot["checksum"] else state["pending_packages"]
+        for name, evr in packages.items():
             if "-" not in evr:
                 evr += "-1"
             print(f" {name}-{evr}.x86_64")
