@@ -105,7 +105,7 @@ and Enter to choose a role. Number shortcuts also work.
 
 | Role | What Apply changes | What to open afterwards |
 | --- | --- | --- |
-| Stream games from this PC | The signed system package `polaris` and, if selected, host input setup. An installed `polaris-kms` stays in step on upgrade. | On Bazzite with host setup selected, the installer starts Polaris and opens the local web console. On other hosts, start `polaris` in the desktop session. Approve the playing device in the console. |
+| Stream games from this PC | The signed `polaris` system package and the host options you select. An installed `polaris-kms` stays in step on upgrade. | On Bazzite with host setup selected, the installer starts Polaris and opens the local web console. On Fedora or Arch, startup before sign-in starts the service for you. For a basic installation, start Polaris in the desktop session. Approve the playing device in the console. |
 | Play games from another PC | The desktop user's signed Nova Stable or Beta Flatpak and KDE 6.10 runtime. | Run the displayed `flatpak run --user … --standalone` command and choose the streaming PC in Nova. |
 | Do both | The reviewed host operation followed by the reviewed player operation. | The Polaris console manages the host. Nova opens the player. |
 
@@ -124,8 +124,10 @@ An unchecked choice preserves the existing setting.
 | Capture the host display (KMS) | Installs the matching signed `polaris-kms` helper and asks the packaged setup tool to grant this account direct display capture. If the new group needs another login, the installer carries the choice forward. |
 | Start Polaris before sign-in | Enables the Polaris user service at boot and enables lingering for this account. Its service manager can keep running after sign-out. |
 
-Enter the administrator password when requested. If the installer asks for a
-new login or restart, sign in to the same account to finish. On rpm-ostree,
+Enter the administrator password when requested. If new KMS permissions need
+a fresh login, sign out of all sessions and sign back into the same account.
+A restart also works when another session or lingering keeps the old groups
+alive. Polaris finishes the selected setup at sign-in. On rpm-ostree,
 KMS account setup requires a Polaris build with support for image-managed groups.
 Automation can explicitly request these options with `--enable-kms` and
 `--enable-headless-boot`. Both require host setup.
