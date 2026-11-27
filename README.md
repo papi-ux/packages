@@ -135,6 +135,11 @@ a fresh login, sign out of all sessions and sign back into the same account.
 A restart also works when another session or lingering keeps the old groups
 alive. Polaris finishes the selected setup at sign-in. On rpm-ostree,
 KMS account setup requires a Polaris build with support for image-managed groups.
+If the installed build lacks that support, Host review shows **Waiting for a
+compatible Polaris update**. The installer saves your KMS choice for a compatible
+deployment. Startup before sign-in can still finish if you selected it. To stop
+waiting, select **Cancel request** in Host review and confirm. If an older
+installer saved the request, a normal Host **Apply** updates its sign-in helper.
 Automation can explicitly request these options with `--enable-kms` and
 `--enable-headless-boot`. Both require host setup.
 

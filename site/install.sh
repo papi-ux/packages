@@ -1772,6 +1772,7 @@ manage_nova() {
 host_completion_program() {
   cat <<'POLARIS_FINISH'
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -1793,11 +1794,7 @@ MARKER = "X-Polaris-Installer=true"
 DEPLOYMENT = "X-Polaris-Deployment="
 PLAN = "X-Polaris-Setup="
 BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
-home = Path.home()
-user_config = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
-user_state = Path(os.environ.get("XDG_STATE_HOME") or home / ".local/state") / "polaris-installer"
-desktop = user_config / "autostart" / "com.papiux.PolarisInstaller.desktop"
-helper = user_state / "finish-host.py"
+WAITING = "Waiting for a compatible Polaris update"
 mode, target, guided = sys.argv[1:4]
 log_path = sys.argv[4] if len(sys.argv) > 4 else ""
 interactive = guided == "1"
@@ -1805,6 +1802,28 @@ star, check = sys.argv[5:7] if len(sys.argv) >= 7 else ("", "[ok] ")
 kms, headless, manager = sys.argv[7:10] if len(sys.argv) >= 10 else ("0", "0", "")
 next_deployment = sys.argv[10] if len(sys.argv) > 10 else "-"
 uid = os.geteuid()
+if mode in ("review-kms", "cancel-kms") and uid == 0:
+    # A sudo invocation reviews and cancels as its caller, without opening a
+    # login session or following root's HOME or XDG directories.
+    try:
+        account = pwd.getpwnam(os.environ.get("SUDO_USER", ""))
+    except KeyError:
+        sys.exit("Choose host options as the desktop account that will stream.")
+    if not account.pw_uid:
+        sys.exit("Choose host options as the desktop account that will stream.")
+    os.initgroups(account.pw_name, account.pw_gid)
+    os.setgid(account.pw_gid)
+    os.setuid(account.pw_uid)
+    uid = account.pw_uid
+    os.environ["HOME"] = account.pw_dir
+    for key in ("XDG_CONFIG_HOME", "XDG_STATE_HOME"):
+        os.environ.pop(key, None)
+home = Path.home()
+user_config = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
+user_state = Path(os.environ.get("XDG_STATE_HOME") or home / ".local/state") / "polaris-installer"
+default_desktop = user_config / "autostart" / "com.papiux.PolarisInstaller.desktop"
+default_helper = user_state / "finish-host.py"
+desktop, helper = default_desktop, default_helper
 restart_pending = False
 finish_action = "deferred"
 
@@ -1838,21 +1857,22 @@ def append_log(text):
             pass
 
 
-def desktop_exec(deployment):
-    if not helper.is_absolute() or any(ord(ch) < 32 for ch in str(helper)):
+def desktop_exec(deployment, program):
+    if not program.is_absolute() or any(ord(ch) < 32 for ch in str(program)):
         raise ValueError("The desktop state directory must be an absolute path without control characters.")
     # Desktop Entry Exec quoting is processed after general string escapes.
-    argument = "".join("\\" + ch if ch in ('"', "\\", "$", chr(96)) else ch for ch in str(helper))
+    argument = "".join("\\" + ch if ch in ('"', "\\", "$", chr(96)) else ch for ch in str(program))
     argument = argument.replace("\\", "\\\\").replace("%", "%%")
     return f'Exec=/usr/bin/python3 -I "{argument}" login {deployment} 1'
 
 
-def queued_job():
-    if not desktop.is_symlink() and desktop.is_file():
-        lines = desktop.read_text().splitlines()
+def queued_job(entry=None, program=None):
+    entry = entry or desktop
+    if not entry.is_symlink() and entry.is_file():
+        lines = entry.read_text().splitlines()
         if MARKER in lines:
             deployment = next((line[len(DEPLOYMENT):] for line in lines if line.startswith(DEPLOYMENT)), None)
-            if not deployment or [line for line in lines if line.startswith("Exec=")] != [desktop_exec(deployment)]:
+            if not deployment or [line for line in lines if line.startswith("Exec=")] != [desktop_exec(deployment, program or helper)]:
                 return None, {}
             data = next((line[len(PLAN):] for line in lines if line.startswith(PLAN)), "{}")
             plan = json.loads(data)
@@ -1871,9 +1891,10 @@ def clear_login_job(completed, plan):
             helper.unlink()
 
 
-def our_helper():
-    return not helper.is_symlink() and helper.is_file() and (
-        f'MARKER = "{MARKER}"'.encode() in helper.read_bytes().splitlines())
+def our_helper(program=None):
+    program = program or helper
+    return not program.is_symlink() and program.is_file() and (
+        f'MARKER = "{MARKER}"'.encode() in program.read_bytes().splitlines())
 
 
 def select_job(deployment, plan):
@@ -1893,6 +1914,13 @@ def select_job(deployment, plan):
         desktop, helper = other_entry, other_helper
 
 
+def entry_bytes(deployment, plan, program):
+    return ("[Desktop Entry]\nType=Application\nName=Finish Polaris Setup\n"
+            f"{desktop_exec(deployment, program)}\n"
+            f"Terminal=true\n{MARKER}\n{DEPLOYMENT}{deployment}\n"
+            f"{PLAN}{json.dumps(plan, separators=(',', ':'))}\n").encode()
+
+
 def queue_for_login(deployment, plan):
     previous, saved = queued_job()
     if os.path.lexists(desktop) and previous is None:
@@ -1910,11 +1938,135 @@ def queue_for_login(deployment, plan):
                 "kms": saved["kms"] or plan.get("kms", False),
                 "headless": saved["headless"] or plan.get("headless", False)}
     atomic_write(helper, Path(__file__).read_bytes(), 0o700)
-    entry = ("[Desktop Entry]\nType=Application\nName=Finish Polaris Setup\n"
-             f"{desktop_exec(deployment)}\n"
-             f"Terminal=true\n{MARKER}\n{DEPLOYMENT}{deployment}\n"
-             f"{PLAN}{json.dumps(plan, separators=(',', ':'))}\n")
-    atomic_write(desktop, entry.encode(), 0o600)
+    atomic_write(desktop, entry_bytes(deployment, plan, helper), 0o600)
+
+
+def image_requests():
+    # Only consider the exact files written for this user. A different login
+    # entry, a newer plan format or another account's file is not ours to edit.
+    for entry in sorted(default_desktop.parent.glob("com.papiux.PolarisInstaller*.desktop")):
+        suffix = entry.stem.removeprefix(default_desktop.stem)
+        if suffix and not re.fullmatch(r"-[0-9a-f]{64}", suffix):
+            continue
+        program = default_helper.with_name(f"finish-host{suffix}.py")
+        try:
+            deployment, plan = queued_job(entry, program)
+            if (not deployment or not re.fullmatch(r"[0-9a-f]{64}", deployment)
+                    or (suffix and suffix != "-" + deployment)
+                    or plan.get("kms") is not True or type(plan.get("headless")) is not bool
+                    or set(plan) - {"kms", "headless", "account", "uid", "next_deployment", "wait_update",
+                                    "wait_manager", "wait_boot", "headless_done"}
+                    or entry.stat().st_uid != os.getuid() or program.lstat().st_uid != os.getuid()
+                    or entry.read_bytes() != entry_bytes(deployment, plan, program) or not our_helper(program)):
+                continue
+            yield entry, program, deployment, plan
+        except (OSError, RuntimeError, ValueError):
+            continue
+
+
+def image_state():
+    status = json.loads(run("rpm-ostree", "status", "--json").stdout)
+    deployments = status["deployments"]
+    boot, = [row for row in deployments if row["booted"] is True]
+    if (status["transaction"] is not None or boot.get("live-inprogress")
+            or not re.fullmatch(r"[0-9a-f]{64}", boot["checksum"])):
+        raise RuntimeError("Could not verify the booted Polaris deployment.")
+    return deployments, boot
+
+
+def image_identity(boot):
+    commit = boot.get("live-replaced") or boot["checksum"]
+    if (not isinstance(boot["osname"], str) or not boot["osname"] or boot["unlocked"] != "none"
+            or not re.fullmatch(r"[0-9a-f]{64}", commit)):
+        raise RuntimeError("Could not verify the immutable deployment for KMS setup.")
+    return {"osname": boot["osname"], "checksum": commit}
+
+
+def image_supports_kms(boot, plan):
+    # Match the local RPMs to this exact image, including a verified live
+    # replacement. Probe the packaged binary as the caller, before any sudo.
+    commit = image_identity(boot)["checksum"]
+    version = check_packages(boot["checksum"], plan).removeprefix("0:")
+    rows = run("rpm-ostree", "db", "list", commit).stdout.splitlines()
+    pair = sorted(line.strip() for line in rows[1:] if
+                  line.strip().rsplit("-", 2)[0] in ("polaris", "polaris-kms"))
+    if (rows[:1] != ["ostree commit: " + commit] or not version.endswith(".x86_64")
+            or pair != sorted([f"polaris-{version}", f"polaris-kms-{version}"])):
+        raise RuntimeError("The installed Polaris package pair does not match the booted deployment.")
+    help_text = run(POLARIS, "--setup-host", "--help").stdout
+    if image_identity(image_state()[1]) != image_identity(boot):
+        raise RuntimeError("The Polaris deployment changed during the KMS check.")
+    return "on rpm-ostree hosts through systemd's userdb" in " ".join(help_text.split())
+
+
+def on_selected_boot(boot, deployment, plan):
+    return boot["checksum"] in (deployment, plan.get("next_deployment"))
+
+
+def waiting_request():
+    jobs = list(image_requests())
+    if not jobs:
+        return None
+    _, boot = image_state()
+    # Prefer the request bound to the running image if several jobs exist.
+    jobs.sort(key=lambda job: not on_selected_boot(boot, job[2], job[3]))
+    for entry, program, deployment, plan in jobs:
+        wait = plan.get("wait_update")
+        if wait:
+            if wait.get("osname") != boot["osname"]:
+                continue
+        elif (not on_selected_boot(boot, deployment, plan) or plan.get("wait_boot") or plan.get("wait_manager")
+              or image_supports_kms(boot, plan)):
+            continue
+        # A second Apply may replace even a byte-identical request. Bind the
+        # confirmation to the exact entry and helper that the player reviewed.
+        token = hashlib.sha256()
+        for path in (entry, program):
+            info = path.stat()
+            token.update(str((path, info.st_dev, info.st_ino, info.st_ctime_ns)).encode())
+        return token.hexdigest(), entry, program, deployment, plan
+    return None
+
+
+def control_kms_request():
+    if mode == "review-kms":
+        request = waiting_request()
+        if request:
+            print(request[0], request[3][:12])
+        return
+    # The original installer creates this lock before arming a job. Reviewing
+    # a fresh account or cancelling an already-finished job creates no files.
+    with (user_state / "finish.lock").open("r") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        request = waiting_request()
+        if not request or request[0] != target:
+            raise RuntimeError("The saved KMS request changed. Review it again.")
+        _, entry, program, deployment, plan = request
+        if plan["headless"] and not plan.get("headless_done"):
+            remaining = {key: plan[key] for key in ("account", "uid", "headless", "next_deployment") if key in plan}
+            remaining["kms"] = False
+            atomic_write(entry, entry_bytes(deployment, remaining, program), 0o600)
+        else:
+            entry.unlink()
+            program.unlink()
+        print("Saved KMS request cancelled.")
+
+
+def refresh_image_request(deployment):
+    # An old menu left its own Python program in the user's home. A normal
+    # confirmed Host rerun upgrades that exact continuation, even without a
+    # new KMS selection. Never run its account options on the plain Apply.
+    for entry, program, previous, saved in image_requests():
+        if deployment not in (previous, saved.get("next_deployment")):
+            continue
+        source = Path(__file__).read_bytes()
+        if program.read_bytes() != source:
+            atomic_write(program, source, 0o700)
+        if mode == "now" and not saved.get("wait_update") and not saved.get("wait_boot") and not saved.get("wait_manager"):
+            _, boot = image_state()
+            if on_selected_boot(boot, previous, saved) and not image_supports_kms(boot, saved):
+                saved["wait_update"] = image_identity(boot)
+                atomic_write(entry, entry_bytes(previous, saved, program), 0o600)
 
 
 def admin_setup(*options):
@@ -2167,18 +2319,10 @@ def check_mutable_boot(deployment):
                                "Setup will retry after the matching driver boots and you sign in.")
 
 
-def apply_options(deployment, plan, mutable):
+def apply_options(deployment, plan):
     account_home = Path(pwd.getpwuid(uid).pw_dir)
     active, parked = kms_files(account_home)
     link = wants_link(account_home)
-    if plan["kms"] and not mutable:
-        # Polaris 1.5.0 can put the layered polaris-kms group into /etc/group and
-        # block future image transactions. Probe the exact booted package without sudo.
-        help_text = run(POLARIS, "--setup-host", "--help").stdout
-        if "on rpm-ostree hosts through systemd's userdb" not in " ".join(help_text.split()):
-            raise RuntimeError("This Polaris package cannot safely enroll this account in DRM/KMS "
-                               "on an rpm-ostree host. It needs a package with systemd userdb "
-                               "support. DRM/KMS setup was skipped.")
     if plan["kms"]:
         for path in (active, parked):
             if os.path.lexists(path) and not helper_drop_in(path):
@@ -2284,6 +2428,7 @@ def activate_options(deployment, plan, mutable, details):
     elif not pending:
         clear_login_job(deployment, plan)
         finish_action = "check-console"
+    return not pending
 
 
 def check_packages(deployment, plan):
@@ -2302,17 +2447,22 @@ def check_packages(deployment, plan):
     if (len(rows) != len(names) or any(len(row) != 2 for row in rows)
             or {row[0] for row in rows} != set(names) or len({row[1] for row in rows}) != 1):
         raise RuntimeError(f"Could not verify matching installed versions for {', '.join(names)}.")
+    return rows[0][1]
 
 
 def finish(deployment, plan):
     mutable = deployment in ("dnf", "pacman")
-    if mode == "login" and deployment != "desktop" and not mutable:
-        deployments = json.loads(run("rpm-ostree", "status", "--json").stdout)["deployments"]
-        allowed = [deployment]
-        if plan.get("next_deployment"):
-            allowed.append(plan["next_deployment"])
-        if not any(row.get("booted") and row.get("checksum") in allowed for row in deployments):
-            if any(row.get("staged") and row.get("checksum") in allowed for row in deployments):
+    image_kms = not mutable and plan.get("kms")
+    wait = plan.get("wait_update")
+    parked_plan = None
+    if deployment != "desktop" and not mutable and (mode == "login" or image_kms):
+        deployments, boot = image_state()
+        if wait and wait["osname"] != boot["osname"]:
+            return
+        if not on_selected_boot(boot, deployment, plan) and not wait:
+            if mode != "login":
+                raise RuntimeError("The selected Polaris deployment is no longer booted.")
+            if any(row.get("staged") and on_selected_boot(row, deployment, plan) for row in deployments):
                 print("The Polaris deployment is still waiting for a restart.")
             else:
                 clear_login_job(deployment, plan)
@@ -2330,9 +2480,37 @@ def finish(deployment, plan):
             return
         if mutable and mode == "login":
             check_mutable_boot(deployment)
-    check_packages(deployment, plan)
+    if image_kms:
+        identity = image_identity(boot)
+        if wait and not on_selected_boot(boot, deployment, plan):
+            # Another deployment can have its own approved login job. Let
+            # that job finish before carrying an older request onto its boot.
+            if any(entry != desktop and on_selected_boot(boot, other, saved)
+                   for entry, _, other, saved in image_requests()):
+                return
+        if wait != identity:
+            if image_supports_kms(boot, plan):
+                if wait:
+                    del plan["wait_update"]
+                    plan.pop("headless_done", None)
+                    plan["next_deployment"] = boot["checksum"]
+                    queue_for_login(deployment, plan)
+            else:
+                plan["wait_update"] = identity
+                queue_for_login(deployment, plan)
+        if plan.get("wait_update"):
+            print(f"KMS capture: {WAITING}.")
+            if not plan["headless"] or plan.get("headless_done"):
+                return
+            # Startup before sign-in is independent of image-managed KMS
+            # enrollment. Keep the full request until startup is verified.
+            parked_plan = plan
+            plan = {**plan, "kms": False}
+            check_packages(deployment, plan)
+    else:
+        check_packages(deployment, plan)
     if plan:
-        details = apply_options(deployment, plan, mutable)
+        details = apply_options(deployment, plan)
     else:
         details = setup_input()
         append_log(details)
@@ -2355,13 +2533,18 @@ def finish(deployment, plan):
             return
         raise RuntimeError(reload.stdout.strip() or "The desktop service manager is unavailable.")
     if plan:
-        activate_options(deployment, plan, mutable, details)
+        if activate_options(deployment, plan, mutable, details) and parked_plan:
+            parked_plan["headless_done"] = True
+            queue_for_login(deployment, parked_plan)
     else:
         start_desktop(deployment, plan)
 
 
 def main():
     global target, log_path
+    if mode in ("review-kms", "cancel-kms"):
+        control_kms_request()
+        return
     if mode == "console-target":
         port = console_port()
         try:
@@ -2405,7 +2588,13 @@ def main():
                 if mode == "now" and re.fullmatch(r"[0-9a-f]{64}", next_deployment):
                     plan["next_deployment"] = next_deployment
             if mode != "login":
+                if re.fullmatch(r"[0-9a-f]{64}", target) and kms == "0":
+                    refresh_image_request(target)
                 select_job(target or "desktop", plan)
+                if plan.get("kms") and re.fullmatch(r"[0-9a-f]{64}", target):
+                    previous, saved = queued_job()
+                    if saved.get("wait_update") and target in (previous, saved.get("next_deployment")):
+                        plan.update({key: saved[key] for key in ("wait_update", "headless_done") if key in saved})
             if mode in ("after-reboot", "options-after-reboot"):
                 if mode == "options-after-reboot":
                     plan["wait_boot"] = BOOT_ID.read_text().strip()
@@ -2428,6 +2617,10 @@ except (OSError, ValueError, RuntimeError, KeyError) as error:
     append_log(f"Polaris setup could not finish. {error}\n")
     sys.exit(f"Polaris setup could not finish. {error}")
 POLARIS_FINISH
+}
+
+kms_request() {
+  host_completion_program | python3 -I - "$1" "${2:-}" 0
 }
 
 finish_ostree_host() {
@@ -3069,6 +3262,16 @@ interactive_review() {
     details_open=0
     options='d = Details and options, b = back, q = quit'
     default_focus=d
+    reviewed_kms=''
+    if [ "$operation" = install ] && has_host && [ "$manager" = rpm-ostree ] && [ -z "$host_options_reason" ]; then
+      reviewed_kms="$(kms_request review-kms 2>/dev/null)" || reviewed_kms=''
+      if [ -n "$reviewed_kms" ]; then
+        say '  KMS capture: Waiting for a compatible Polaris update.'
+        review_rows=0
+        set -- 'x|Cancel request' "$@"
+        options="x = Cancel request, $options"
+      fi
+    fi
     if [ "$valid" -eq 1 ] && [ "$operation" = install ] && [ "$role" = client ]; then default_focus=a; fi
     if [ "$operation" = install ] && has_host && [ -z "$host_options_reason" ]; then
       if [ "$valid" -eq 1 ]; then
@@ -3111,6 +3314,15 @@ interactive_review() {
           fi
           details_open=1 ;;
         o|O) if [ "$operation" = install ] && has_host && [ -z "$host_options_reason" ]; then host_options; break; fi ;;
+        x|X)
+          [ -n "$reviewed_kms" ] || continue
+          say "Cancel the saved KMS request for deployment ${reviewed_kms#* }?"
+          action_answer 'KMS request [k = Keep request, x = Cancel request]:' k \
+            'k|Keep request' 'x|Cancel request' || cancel
+          if [ "$choice" = x ] || [ "$choice" = X ]; then
+            if kms_request cancel-kms "${reviewed_kms%% *}"; then exit 0; fi
+          fi
+          break ;;
         b|B|back) review_focus=''; choose_role; break ;;
         h|H) if [ "$operation" = install ] && has_host; then
             run_setup=$((1 - run_setup))

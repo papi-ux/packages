@@ -63,6 +63,10 @@ class DesktopSetup(unittest.TestCase):
         self.denied = False
         self.manager = True
         self.booted, self.staged = A, None
+        self.osname = "default"
+        self.boot_fields = {}
+        self.transaction = None
+        self.commit_versions = None
         self.opened = []
         self.env = {"HOME": temp.name, "WAYLAND_DISPLAY": "wayland-0"}
         self.group_live = True
@@ -84,10 +88,15 @@ class DesktopSetup(unittest.TestCase):
         self.calls.append(args)
         result, output = 0, ""
         if args[:2] == ["rpm-ostree", "status"]:
-            rows = [{"booted": True, "checksum": self.booted}]
+            rows = [{"booted": True, "staged": False, "checksum": self.booted, "osname": self.osname,
+                     "unlocked": "none", **self.boot_fields}]
             if self.staged:
-                rows.append({"staged": True, "checksum": self.staged})
-            output = json.dumps({"deployments": rows})
+                rows.insert(0, {"booted": False, "staged": True, "checksum": self.staged})
+            output = json.dumps({"deployments": rows, "transaction": self.transaction})
+        elif args[:3] == ["rpm-ostree", "db", "list"]:
+            self.assertEqual(args[3], self.boot_fields.get("live-replaced") or self.booted)
+            versions = self.versions if self.commit_versions is None else self.commit_versions
+            output = f"ostree commit: {args[3]}\n" + "".join(f" {n}-{v}.x86_64\n" for n, v in versions.items())
         elif args[0] in ("rpm", "pacman"):
             result = int(not self.available)
             if args[-1] == "nvidia-utils":
@@ -97,7 +106,8 @@ class DesktopSetup(unittest.TestCase):
                 if not self.available or any(n not in self.versions for n in names):
                     result, output = 1, "package not installed"
                 else:
-                    output = "".join(f"{n} {self.versions[n]}\n" for n in names)
+                    output = "".join(f"{n} {self.versions[n]}\n" if args[0] == "pacman" else
+                                     f"{n} 0:{self.versions[n]}.x86_64\n" for n in names)
         elif args == [sys.executable, "--setup-host", "--help"]:
             output = ("--enable-kms (on rpm-ostree hosts through systemd's userdb, never\n /etc/group)."
                       if self.fixed_userdb else "--enable-kms Add this account to the polaris-kms group.")
@@ -236,14 +246,78 @@ class DesktopSetup(unittest.TestCase):
         self.assertFalse(self.park.exists())
         self.assertFalse(self.want.exists())
 
-    def test_old_ostree_package_never_attempts_unsafe_group_enrollment(self):
+    def test_old_ostree_package_parks_once_and_recovers_on_a_verified_update(self):
+        self.fixed_userdb = False
+        self.invoke("after-reboot", A, options=("1", "0"))
+        self.assertIn("Waiting for a compatible Polaris update", self.invoke("login", A, program=self.helper))
+        self.assertFalse(any(c[0] == "sudo" for c in self.calls))
+        entry, program = self.job.read_bytes(), self.helper.read_bytes()
+        self.calls.clear()
+        self.invoke("login", A, program=self.helper)
+        self.assertEqual(self.calls, [["rpm-ostree", "status", "--json"]])
+        self.assertEqual((self.job.read_bytes(), self.helper.read_bytes()), (entry, program))
+        self.assertFalse((self.helper.parent / "finish.log").exists())
+        self.booted, self.fixed_userdb = B, True
+        self.versions = {name: "1.5.1-2" for name in self.versions}
+        result = self.invoke("login", A, program=self.helper)
+        self.assertIn("running with the DRM/KMS helper", result)
+        sudo = [c for c in self.calls if c[0] == "sudo"]
+        self.assertEqual(sudo, [["sudo", "-H", sys.executable, "--setup-host", "--enable-kms"]])
+        self.assertIn(["rpm-ostree", "db", "list", B], self.calls[:self.calls.index(sudo[0])])
+        self.assertFalse(self.job.exists())
+
+    def test_cancel_keeps_independent_headless_request_and_requires_the_reviewed_job(self):
         self.fixed_userdb = False
         self.invoke("after-reboot", A, options=("1", "1"))
-        with self.assertRaisesRegex(SystemExit, "systemd userdb"):
-            self.invoke("login", A, program=self.helper)
+        original = self.job.read_bytes()
+        token = self.invoke("review-kms").split()[0]
+        self.assertEqual(self.job.read_bytes(), original)
+        self.invoke("after-reboot", A, options=("1", "1"))
+        with self.assertRaisesRegex(SystemExit, "request changed"):
+            self.invoke("cancel-kms", token)
+        token = self.invoke("review-kms").split()[0]
+        self.assertIn("request cancelled", self.invoke("cancel-kms", token))
+        self.assertIn('"kms":false', self.job.read_text())
         self.assertFalse(any(c[0] == "sudo" for c in self.calls))
-        self.assertTrue(self.job.exists())
-        self.assertFalse(self.want.exists())
+        self.assertIn("start before sign-in", self.invoke("login", A, program=self.helper))
+        self.assertTrue(self.want.samefile(self.unit))
+        self.assertFalse(self.job.exists())
+        self.assertFalse(any("--enable-kms" in c for c in self.calls))
+
+    def test_both_options_on_an_unsupported_image_apply_headless_only_once(self):
+        self.fixed_userdb = False
+        self.assertIn("Waiting for a compatible Polaris update", self.invoke("now", A, options=("1", "1")))
+        self.assertTrue(self.want.samefile(self.unit))
+        self.assertTrue(self.linger)
+        self.assertFalse(self.drop.exists() or self.park.exists())
+        self.assertEqual([c for c in self.calls if c[0] == "sudo"],
+                         [["sudo", "-H", sys.executable, "--setup-host", "--enable-headless-boot"]])
+        self.calls.clear()
+        self.invoke("login", A, program=self.helper)
+        self.assertEqual(self.calls, [["rpm-ostree", "status", "--json"]])
+        self.invoke("cancel-kms", self.invoke("review-kms").split()[0])
+        self.assertFalse(self.job.exists() or self.helper.exists())
+        self.assertTrue(self.linger and self.want.samefile(self.unit))
+        self.assertFalse(any(c[0] == "sudo" for c in self.calls))
+
+    def test_waiting_request_checks_new_stateroot_commit_and_matching_pair(self):
+        self.fixed_userdb = False
+        self.invoke("now", A, options=("1", "0"))
+        original = self.job.read_bytes()
+        self.booted, self.osname, self.fixed_userdb = B, "other", True
+        self.calls.clear()
+        self.invoke("login", A, program=self.helper)
+        self.assertEqual(self.calls, [["rpm-ostree", "status", "--json"]])
+        self.osname = "default"
+        self.versions["polaris"] = "1.5.1-2"
+        with self.assertRaisesRegex(SystemExit, "matching installed versions"):
+            self.invoke("login", A, program=self.helper)
+        self.versions["polaris-kms"] = "1.5.1-2"
+        self.commit_versions = {name: "1.5.0-1" for name in self.versions}
+        with self.assertRaisesRegex(SystemExit, "does not match the booted deployment"):
+            self.invoke("login", A, program=self.helper)
+        self.assertEqual(self.job.read_bytes(), original)
+        self.assertFalse(any(c[0] == "sudo" for c in self.calls))
 
     def test_native_exit_zero_is_insufficient_for_each_option(self):
         self.apply_native = False
