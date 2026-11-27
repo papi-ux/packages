@@ -1605,6 +1605,7 @@ import re
 import signal
 import subprocess
 import sys
+from datetime import datetime
 
 product, suffix, host_repo, nova_feed, app = sys.argv[1:]
 api = "https://api.github.com/repos/papi-ux/" + product
@@ -1651,8 +1652,8 @@ def document(url, limit):
 
 
 def line(url):
-    value, = get(url, 256).decode("ascii").splitlines()
-    return value
+    raw = get(url, 256).decode("ascii")
+    return raw[:-1] if raw.endswith("\n") else raw
 
 
 def version(tag):
@@ -1697,14 +1698,14 @@ def public_release(stable_tag):
                 continue
             require(tag in versions and tag not in published)
             require(row["draft"] is False and row["prerelease"] is (key[3] != STABLE)
-                    and row["html_url"] == releases + "/tag/" + tag
-                    and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z", row["published_at"]))
+                    and row["html_url"] == releases + "/tag/" + tag)
+            datetime.strptime(row["published_at"], "%Y-%m-%dT%H:%M:%SZ")
             published[tag] = row
         if len(rows) < 20 or (highest in published and highest_stable in published):
             break
     else:
         raise ValueError("incomplete release index")
-    require(stable_tag in published and not any(versions[t][3] == STABLE and t != stable_tag for t in published))
+    require([tag for tag in published if versions[tag][3] == STABLE] == [stable_tag])
     tag = max(published, key=versions.get)
     require(versions[tag][3] == BETA)
     return published[tag]
