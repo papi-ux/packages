@@ -526,7 +526,7 @@ fedora_repo_file() {
 # older entries below the booted one are rollbacks, never install targets.
 read_ostree_target() {
   need python3
-  ostree_state="$(python3 -I - <<'PY'
+  ostree_state="$(python3 -I - "${enable_kms:-0}" <<'PY'
 import hashlib
 import json
 import re
@@ -541,19 +541,23 @@ def checksum(value):
         raise ValueError("invalid deployment checksum")
     return value
 
-def polaris_rpm(packages):
-    matches = []
+selected = ("polaris", "polaris-kms") if sys.argv[1] == "1" else ("polaris",)
+
+def selected_rpms(packages):
+    matches = {}
     for package in packages:
         name, version, release_arch = package.rsplit("-", 2)
         if not name or not version or "." not in release_arch:
             raise ValueError("incomplete RPM inventory entry")
-        if name == "polaris":
-            matches.append(package.replace("polaris-0:", "polaris-", 1))
-    if not matches:
-        return "-"
-    if len(matches) != 1 or not re.fullmatch(r"polaris-[\w.+:~^%]+-[\w.+~^%]+\.x86_64", matches[0]):
-        raise ValueError("ambiguous Polaris RPM identity")
-    return matches[0]
+        if name in selected:
+            evra = f"{version.removeprefix('0:')}-{release_arch}"
+            if name in matches or not re.fullmatch(r"[\w.+:~^%]+-[\w.+~^%]+\.x86_64", evra):
+                raise ValueError(f"ambiguous {name} RPM identity")
+            matches[name] = evra
+    return matches
+
+def identity(packages, name):
+    return f"{name}-{packages[name]}" if name in packages else "-"
 
 try:
     status = json.loads(output("rpm-ostree", "status", "--json"))
@@ -573,36 +577,56 @@ try:
     pristine = boot["unlocked"] == "none" and not boot.get("live-replaced")
     # Querying all matching RPMs succeeds with zero rows for an absent package.
     # A failed database read must never be interpreted as permission to install.
-    installed = output("rpm", "-qa", "--qf", "%{NEVRA}\\n", "polaris").splitlines()
-    live_rpm = polaris_rpm(installed)
-    if installed and live_rpm == "-":
-        raise ValueError("could not identify the booted Polaris RPM")
-    staged_rpm = "-"
+    installed = output("rpm", "-qa", "--qf", "%{NEVRA}\\n", *selected).splitlines()
+    live = selected_rpms(installed)
+    if len(installed) != len(live):
+        raise ValueError("could not identify the booted Polaris RPMs")
+    staged = {}
     if waiting:
         # The unfiltered list reads package metadata from this immutable commit.
         rows = output("rpm-ostree", "db", "list", target_id).splitlines()
         if len(rows) < 2 or rows[0] != "ostree commit: " + target_id:
             raise ValueError("could not read the staged RPM inventory")
-        staged_rpm = polaris_rpm(row.strip() for row in rows[1:])
-    # A layer may change only the Polaris request on the reviewed base. Keep
-    # other package requests, overrides and image origin bound to that review.
+        staged = selected_rpms(row.strip() for row in rows[1:])
+    target_rpms = staged if waiting else live
+    missing = [name for name in selected if name not in target_rpms]
+    if missing:
+        action = "layer"
+    elif len(set(target_rpms.values())) != 1:
+        raise ValueError("polaris and polaris-kms have different versions in the target deployment")
+    elif waiting and (staged != live or ("polaris-kms" in selected and boot.get("live-replaced") != target_id)):
+        # A previously staged update owns the next boot. A verified live apply
+        # of that exact commit can already use its packages on this boot.
+        action = "after-reboot"
+    else:
+        action = "now"
+
+    # Bind both the reviewed request set and the exact additions authorized by
+    # this layer. A base-image package needs no new direct package request.
     context = {k: v for k, v in target.items() if k.startswith(("requested-", "initramfs-")) or
                k in ("osname", "origin", "container-image-reference", "regenerate-initramfs", "cliwrap")}
     requested = target["requested-packages"]
-    if not isinstance(requested, list) or not all(isinstance(p, str) for p in requested):
+    if (not isinstance(requested, list) or not all(isinstance(p, str) for p in requested)
+            or len(set(requested)) != len(requested)):
         raise ValueError("invalid package requests")
-    context["requested-packages"] = sorted(p for p in requested if p != "polaris")
     context["base"] = checksum(target.get("base-checksum", target_id))
-    binding = hashlib.sha256(json.dumps(context, sort_keys=True).encode()).hexdigest()
-    print(boot_id, target_id if waiting else "-", live_rpm, staged_rpm,
-          int(pristine), int("polaris" in requested), binding)
+    def binding(requests):
+        context["requested-packages"] = sorted(requests)
+        return hashlib.sha256(json.dumps(context, sort_keys=True).encode()).hexdigest()
+    print(boot_id, target_id if waiting else "-", identity(live, "polaris"), identity(staged, "polaris"),
+          identity(live, "polaris-kms"), identity(staged, "polaris-kms"), int(pristine), action,
+          binding(requested), binding(set(requested).union(missing)), *missing)
 except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, IndexError) as exc:
     sys.exit(f"Could not verify the rpm-ostree deployment: {exc}")
 PY
 )" || die 'Deployment state is unknown. Polaris installation stopped.'
-  read -r boot_checksum pending_checksum boot_rpm pending_rpm pristine_boot polaris_requested layer_base <<EOF
+  read -r boot_checksum pending_checksum boot_rpm pending_rpm boot_kms pending_kms pristine_boot \
+    ostree_action layer_base expected_layer_base missing_packages <<EOF
 $ostree_state
 EOF
+  boot_packages="$boot_rpm" pending_packages="$pending_rpm"
+  [ "$boot_kms" = - ] || boot_packages="$boot_rpm and $boot_kms"
+  [ "$pending_kms" = - ] || pending_packages="$pending_rpm and $pending_kms"
 }
 
 # Use explicit commit arguments. Without both, db diff can compare a rollback
@@ -616,29 +640,43 @@ try:
     if (diff["ostree-commit-from"], diff["ostree-commit-to"]) != tuple(sys.argv[1:3]):
         raise ValueError("unexpected diff endpoints")
     changes = diff["pkgdiff"]
-    additions = []
+    additions_only = True
+    before = sys.argv[3:5]
+    after = sys.argv[5:7]
+    names = {rpm.rsplit("-", 2)[0] for rpm in after if rpm != "-"}
+    required = [new for old, new in zip(before, after) if old == "-" and new != "-"]
+    selected_additions = []
     for name, kind, details in changes:
         if type(kind) is not int or kind not in (0, 1, 2, 3):
             raise ValueError("unknown RPM change")
         if kind == 0:
             pkg, evr, arch = details["NewPackage"]
-            if pkg != name or "PreviousPackage" in details:
+            if (not all(isinstance(s, str) and s for s in (pkg, evr, arch))
+                    or pkg != name or "PreviousPackage" in details):
                 raise ValueError("invalid package addition")
-            additions.append(f"{pkg}-{evr}.{arch}")
-    if sys.argv[3] not in additions:
-        raise ValueError("the diff does not add the staged Polaris RPM")
-    print("live" if len(additions) == len(changes) else "reboot")
+            if pkg in names:
+                evr = evr.removeprefix("0:")
+                selected_additions.append(f"{pkg}-{evr}.{arch}")
+        else:
+            additions_only = False
+    if sorted(required) != sorted(selected_additions):
+        raise ValueError("the diff does not add the selected staged RPMs")
+    if additions_only:
+        for old, new in zip(before, after):
+            if old != "-" and old != new:
+                raise ValueError("an installed RPM changed in an additions-only diff")
+    print("live" if additions_only else "reboot")
 except (ValueError, TypeError, KeyError) as exc:
     sys.exit(f"Could not verify the staged package changes: {exc}")
-' "$boot_checksum" "$pending_checksum" "$pending_rpm"
+' "$boot_checksum" "$pending_checksum" "$boot_rpm" "$boot_kms" "$pending_rpm" "$pending_kms"
 }
 
 complete_ostree_package() {
   if [ "$1" = now ]; then
-    host_result="$boot_rpm installed on this boot"
+    host_result="$boot_packages installed on this boot"
     set -- now "$boot_checksum"
   else
-    host_result="$pending_rpm staged for the next boot"
+    host_result="$pending_packages staged for the next boot"
   fi
   say "Polaris: $host_result."
   if [ "$run_setup" -eq 0 ]; then
@@ -650,19 +688,21 @@ complete_ostree_package() {
 }
 
 layer_ostree_package() {
-  step 3 'Packages' 'layering Polaris'
+  step 3 'Packages' "layering $missing_packages"
   reviewed_state="$ostree_state"
   if [ "$dry_run" -eq 0 ]; then
     read_ostree_target
     [ "$ostree_state" = "$reviewed_state" ] || die 'The deployment changed before layering. Review the installer again.'
   fi
-  before_boot="$boot_checksum" before_pending="$pending_checksum" before_base="$layer_base" before_pristine="$pristine_boot"
-  sudo_run_live rpm-ostree install --idempotent polaris
+  before_boot="$boot_checksum" before_pending="$pending_checksum" expected_base="$expected_layer_base" before_pristine="$pristine_boot"
+  # The deployment reader emits only missing names from its fixed package list.
+  # shellcheck disable=SC2086
+  sudo_run_live rpm-ostree install --idempotent $missing_packages
   if [ "$dry_run" -eq 1 ]; then
     if [ "$before_pending" = - ] && [ "$pristine_boot" -eq 1 ]; then
       note 'For additions only, apply the verified staged commit to this boot:'
       show_command "${SUDO:+$SUDO }rpm-ostree apply-live --target <verified staged checksum>"
-      note 'Verify that the installed Polaris RPM matches the staged RPM.'
+      note 'Verify that the installed Polaris RPMs match the staged RPMs.'
     else
       note 'Keep the pending changes for the next boot.'
     fi
@@ -673,31 +713,50 @@ layer_ostree_package() {
   fi
 
   read_ostree_target
-  [ "$before_boot" = "$boot_checksum" ] && [ "$before_base" = "$layer_base" ] ||
+  [ "$before_boot" = "$boot_checksum" ] && [ "$expected_base" = "$layer_base" ] ||
     die 'The base image or other package requests changed during layering. Review the pending deployment before continuing.'
-  [ "$pending_checksum" != - ] && [ "$pending_rpm" != - ] && [ "$polaris_requested" -eq 1 ] ||
-    die 'The layering transaction returned without a verified staged Polaris RPM.'
-  step_done "$pending_rpm staged"
-  if [ "$boot_rpm" = "$pending_rpm" ]; then
+  [ "$pending_checksum" != - ] && [ "$ostree_action" != layer ] ||
+    die 'The layering transaction returned without a verified staged Polaris RPM for every selected package.'
+  step_done "$pending_packages staged"
+  if [ "$ostree_action" = now ]; then
     complete_ostree_package now
     return
   fi
-  if [ "$before_pending" = - ] && [ "$before_pristine" -eq 1 ] && [ "$pristine_boot" -eq 1 ] && [ "$boot_rpm" = - ]; then
+  if [ "$before_pending" = - ] && [ "$before_pristine" -eq 1 ] && [ "$pristine_boot" -eq 1 ]; then
     live_plan="$(ostree_live_plan)" || die 'Could not identify a safe live target. The deployment was kept for inspection.'
     if [ "$live_plan" = live ]; then
-      verified_state="$ostree_state" verified_commit="$pending_checksum" verified_rpm="$pending_rpm"
+      verified_state="$ostree_state" verified_commit="$pending_checksum" verified_packages="$pending_packages"
       read_ostree_target
       [ "$ostree_state" = "$verified_state" ] || die 'The staged deployment changed before live apply. Review the installer again.'
       sudo_run_live rpm-ostree apply-live --target "$verified_commit"
       read_ostree_target
       [ "$boot_checksum" = "$before_boot" ] && [ "$pending_checksum" = "$verified_commit" ] &&
-        [ "$boot_rpm" = "$verified_rpm" ] || die "Live apply returned, but the booted system and staged $verified_rpm could not be verified."
+        [ "$layer_base" = "$expected_base" ] && [ "$pending_packages" = "$verified_packages" ] &&
+        [ "$boot_packages" = "$verified_packages" ] || die "Live apply returned, but the booted system and staged $verified_packages could not be verified."
       complete_ostree_package now
       return
     fi
     note 'The transaction also replaces or removes packages. It takes effect on the next boot.'
   fi
   complete_ostree_package after-reboot "$pending_checksum"
+}
+
+# A successful transaction alone does not prove the optional helper can be
+# used. Read both installed packages from the same local database query.
+verify_kms_packages() {
+  [ "$dry_run" -eq 0 ] || return 0
+  if matches fedora; then
+    pair="$(rpm -q --qf '%{NAME} %{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}\n' polaris.x86_64 polaris-kms.x86_64)" ||
+      die 'Could not verify both installed Polaris RPMs. Host setup was skipped.'
+  else
+    pair="$(pacman -Q polaris polaris-kms)" || die 'Could not verify both installed Polaris packages. Host setup was skipped.'
+  fi
+  pair_version="$(printf '%s\n' "$pair" | awk '
+    NF == 2 && $1 == "polaris"     { host = $2 }
+    NF == 2 && $1 == "polaris-kms" { kms = $2 }
+    END { if (NR != 2 || host == "" || host != kms) exit 1; print host }
+  ')" || die 'The installed polaris and polaris-kms packages do not match. Host setup was skipped.'
+  note "Verified polaris and polaris-kms at $pair_version."
 }
 
 install_fedora() {
@@ -739,7 +798,16 @@ install_fedora() {
   # 1.4.12-1 package ended with 1.4.12-1. upgrade moves it, and does nothing
   # when it is current. polaris-kms requires the exact version of polaris beside
   # it, so it moves in the same transaction.
-  if [ -z "$installed_before" ]; then
+  if [ "${enable_kms:-0}" -eq 1 ]; then
+    if [ -n "$installed_before" ] && [ -n "$(installed_version polaris-kms)" ]; then
+      dnf_action=upgrade
+    else
+      dnf_action=install
+    fi
+    step 3 'Packages' "$dnf_action polaris and polaris-kms"
+    sudo_run_live dnf "$dnf_action" -y --from-repo=polaris --no-allow-downgrade polaris polaris-kms || return "$?"
+    verify_kms_packages
+  elif [ -z "$installed_before" ]; then
     step 3 'Packages' 'installing Polaris'
     sudo_run_live dnf install -y polaris
   elif [ -n "$(installed_version polaris-kms)" ]; then
@@ -845,7 +913,13 @@ install_arch() {
   # ones. With -Sy an audit run left ten system packages pending, systemd among
   # them. --noconfirm because stdin is this script when it arrives through a
   # pipe, so pacman has nobody to ask.
-  if [ -z "$installed_before" ]; then
+  if [ "${enable_kms:-0}" -eq 1 ] && { [ -z "$installed_before" ] || [ -z "$(installed_version polaris-kms)" ]; }; then
+    # Qualify the new targets with the signed repository. If Polaris is
+    # already installed, the exact-version helper must not pull it backwards.
+    set -- "polaris/polaris${installed_before:+>=$installed_before}" polaris/polaris-kms
+    step 3 'Packages' 'installing Polaris and polaris-kms with a full system upgrade'
+    sudo_run_live pacman -Syu --noconfirm --needed "$@" || pacman_stopped "$(command_words pacman -Syu "$@")"
+  elif [ -z "$installed_before" ]; then
     step 3 'Packages' 'installing Polaris'
     note 'Arch supports only full upgrades, so pacman upgrades the rest of the'
     note 'system in the same step.'
@@ -862,6 +936,7 @@ install_arch() {
     note 'Polaris is installed, and Arch supports only full upgrades.'
     sudo_run_live pacman -Syu --noconfirm || pacman_stopped 'pacman -Syu'
   fi
+  if [ "${enable_kms:-0}" -eq 1 ]; then verify_kms_packages; fi
 }
 
 # The package step's done line: what happened to Polaris, then how big the
@@ -1788,18 +1863,18 @@ run_selection() {
         die 'The deployment changed after review. Review the installer again.'
       fi
       if [ "$pending_checksum" = - ]; then
-        note "Booted deployment: $boot_checksum (Polaris: $boot_rpm)."
+        note "Booted deployment: $boot_checksum (Polaris: $boot_packages)."
       else
-        note "Keep the pending deployment: $pending_checksum (Polaris: $pending_rpm)."
+        note "Keep the pending deployment: $pending_checksum (Polaris: $pending_packages)."
       fi
-      if [ "$pending_rpm" != - ]; then
-        if [ "$pending_rpm" = "$boot_rpm" ]; then complete_ostree_package now
-        else complete_ostree_package after-reboot "$pending_checksum"; fi
-      elif [ "$pending_checksum" = - ] && [ "$boot_rpm" != - ]; then
-        complete_ostree_package now
-      else
-        install_fedora
+      if [ "${enable_kms:-0}" -eq 1 ] && [ "$review_only" -eq 1 ]; then
+        note "Reviewed boot and package requests: $boot_checksum $layer_base"
       fi
+      case "$ostree_action" in
+        now) complete_ostree_package now ;;
+        after-reboot) complete_ostree_package after-reboot "$pending_checksum" ;;
+        layer) install_fedora ;;
+      esac
     else
       installed_before="$(installed_version polaris)"
       [ "$review_only" -eq 0 ] || say "Polaris in the booted system: ${installed_before:-absent}."
@@ -1874,10 +1949,17 @@ short_review() {
     else
       say "Polaris $sep All users $sep Administrator access for system changes"
       if [ "$manager" = rpm-ostree ]; then
-        if [ "$pending_rpm" != - ] && [ "$pending_rpm" != "$boot_rpm" ]; then
+        if [ "$ostree_action" = after-reboot ]; then
           say '  Polaris is staged. Restart to use the new deployment.'
-        elif [ "$pending_rpm" != - ] || { [ "$pending_checksum" = - ] && [ "$boot_rpm" != - ]; }; then
+        elif [ "$ostree_action" = now ]; then
           say '  Use Polaris on the current boot.'
+        elif [ "${enable_kms:-0}" -eq 1 ]; then
+          say "  Layer the signed packages needed for DRM/KMS capture: $missing_packages."
+          if [ "$pending_checksum" != - ] || [ "$pristine_boot" -eq 0 ]; then
+            say '  Restart to use the new deployment.'
+          else
+            say '  Apply additions live when possible.'
+          fi
         elif [ "$pending_checksum" != - ] || [ "$pristine_boot" -eq 0 ]; then
           say '  Layer the signed host package for the next boot. Restart required.'
         else
