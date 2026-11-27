@@ -190,7 +190,7 @@ step() {
   open_log
   [ "$1" -ne 1 ] || say ''
   step_title="$2"
-  printf '%s[%s/4]%s %s%s%s%s\n' "$c_dim" "$1" "$c_off" "$c_bold" "$2" "$c_off" "${3:+  $c_dim$3$c_off}"
+  printf '%s[%s/4]%s %s%s%s%s\n' "$c_dim" "$1" "$c_off" "$c_heading" "$2" "$c_off" "${3:+  $c_dim$3$c_off}"
   log_line "[$1/4] $2${3:+  $3}"
 }
 # The line that ends a step says done, failed or skipped in words, whatever the
@@ -267,7 +267,7 @@ live_lines() {
     live_line="${live_line% [0-9]*% |*}"
     frame=' '
     if [ "$#" -gt 0 ]; then frame="$1"; shift; set -- "$@" "$frame"; fi
-    printf "\\r%s[K      %s%s%s %.${live_width}s" "$esc" "$c_dim" "$frame" "$c_off" "$live_line"
+    printf "\\r%s[K      %s%s%s %.${live_width}s" "$esc" "$c_mark" "$frame" "$c_off" "$live_line"
   done
   printf '\r%s[K' "$esc"
 }
