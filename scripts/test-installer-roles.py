@@ -49,7 +49,17 @@ class RoleInstaller(unittest.TestCase):
         for cmd in ("sh", "awk", "chmod", "cut", "date", "dd", "grep", "head", "mkdir", "mktemp",
                     "rm", "sed", "sha256sum", "sleep", "stty", "tail", "tr", "wc"):
             (self.bin / cmd).symlink_to(shutil.which(cmd))
-        (self.bin / "python3").symlink_to(sys.executable)
+        # Host status reads the real account home, manager and process table.
+        # Model those facts alongside this fixture's package inventory.
+        self.command_python = self.case / "command-python"
+        self.command_python.symlink_to(sys.executable)
+        python = self.bin / "python3"
+        python.write_text(
+            '#!/bin/sh\nif [ "$1" = -IB ] && [ "$2" = - ]; then\n'
+            '  printf "%s\\n" "${FIXTURE_HOST_STATUS:-|}"\n'
+            'else\n  exec ' + shlex.quote(str(self.command_python.absolute())) + ' "$@"\nfi\n'
+        )
+        python.chmod(0o755)
         for cmd in ("cat", "id", "uname", "stat", "sudo", "curl", "rpmkeys", "rpm", "dnf", "install",
                     "polaris", "rpm-ostree", "pacman", "pacman-key", "tee", "flatpak", "systemctl"):
             (self.bin / cmd).symlink_to(BOUNDARY)
@@ -215,6 +225,7 @@ class RoleInstaller(unittest.TestCase):
         self.assertIn("[x] Start Polaris before sign-in", view)
         self.assertIn("Enable KMS capture. Install the signed helper", view)
         self.assertIn("Start Polaris before sign-in. Keep account services", view)
+        self.assertNotIn("Already on", view)
         self.assertIn("Nothing was changed.", view)
         self.assertNotIn("\x1b[?1049h", view)
         self.no_changes()
@@ -233,16 +244,7 @@ class RoleInstaller(unittest.TestCase):
         self.assertEqual([], self.records("privilege"))
 
     def test_known_host_status_is_separate_from_this_runs_checkboxes(self):
-        python = self.bin / "python3"
-        python.unlink()
-        python.write_text(f"""#!{sys.executable}
-import os, sys
-if sys.argv[1:] == ["-IB", "-"]:
-    print("Waiting for sign-in|Already on")
-else:
-    os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
-""")
-        python.chmod(0o755)
+        self.env["FIXTURE_HOST_STATUS"] = "Waiting for sign-in|Already on"
         view = self.terminal([(CHOOSER, "\n"), (REVIEW, "\n"),
                               ("Host options [Enter =", "3\n"), (REVIEW, "q\n")], args=["--plain"])
         self.assertIn("[ ] Capture the host display (KMS)  - Waiting for sign-in", view)
@@ -278,7 +280,7 @@ else:
 
     def test_select_start_before_sign_in_and_apply_with_enter(self):
         # The completion suite exercises real helper logic at this boundary.
-        python = self.bin / "python3"
+        python = self.command_python
         python.unlink()
         python.write_text(f"""#!{sys.executable}
 import json, os, sys
@@ -531,7 +533,7 @@ else:
     def capture_package_completion(self):
         # Package tests stop at the real installer's handoff to the separate
         # account setup suite. Inventory Python still runs normally.
-        python = self.bin / "python3"
+        python = self.command_python
         python.unlink()
         python.write_text(f"""#!{sys.executable}
 import json, os, sys
@@ -983,7 +985,7 @@ else:
         # boundary here so the combined shell flow can finish both products.
         self.env.update(TERM="xterm-256color", LC_ALL="C.UTF-8")
         self.change(ostree=True, packages={"polaris": "1.5-1", "unrelated": "7"})
-        python = self.bin / "python3"
+        python = self.command_python
         python.unlink()
         python.write_text(f"""#!{sys.executable}
 import os, sys
@@ -1132,7 +1134,7 @@ else:
         (self.bin / "systemd-run").symlink_to(BOUNDARY)
         # Run the actual desktop helper with its installed executable and uid
         # mapped into the fixture. The user manager and both openers are recorded.
-        python = self.bin / "python3"
+        python = self.command_python
         python.unlink()
         python.write_text(f"""#!{sys.executable}
 import os, sys
