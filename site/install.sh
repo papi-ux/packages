@@ -3771,6 +3771,12 @@ answer() {
   [ -n "$choice" ]
 }
 
+clear_visible_review() {
+  if [ "$review_rows" -gt 0 ] && [ -n "$review_size" ] && [ "$closed_panel_size" = "$review_size" ]; then
+    clear_panel_rows $((review_rows + ${1:-0}))
+  fi
+}
+
 host_options_help() {
   say ''
   say 'Host options'
@@ -3825,9 +3831,7 @@ host_options() {
       q|Q|quit) cancel ;;
     esac
   done
-  if [ "$review_rows" -gt 0 ] && [ -n "$review_size" ] && [ "$closed_panel_size" = "$review_size" ]; then
-    clear_panel_rows $((review_rows + help_rows))
-  fi
+  clear_visible_review "$help_rows"
   panel_kind=actions
 }
 
@@ -4039,13 +4043,14 @@ interactive_review() {
           fi ;;
         p|P) if has_host && [ "$operation" = install ] && [ -n "$host_beta_offer" ]; then
             if [ "$host_channel" = beta ]; then host_channel=stable; else host_channel=beta; fi
+            clear_visible_review
             review_focus=a; break
           fi ;;
         c|C) if has_client; then
             if [ "$channel" = beta ]; then channel=stable
             elif [ -n "$nova_beta_offer" ] || { [ "$operation" = uninstall ] && [ "$details_open" -eq 1 ]; }; then channel=beta
             else continue; fi
-            if [ "$operation" = install ]; then review_focus=a; fi
+            if [ "$operation" = install ]; then clear_visible_review; review_focus=a; fi
             break
           fi ;;
         q|Q|quit) cancel ;;
