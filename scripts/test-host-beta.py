@@ -1,0 +1,147 @@
+"""Exercise the installer's release boundary and rpm-ostree request planning without privileges."""
+
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import unittest
+from unittest.mock import patch
+
+
+SOURCE = (Path(__file__).resolve().parents[1] / "site/install.sh").read_text()
+TAG = "v1.5.1-beta.10"
+RPM = "1.5.1~beta.10-1"
+HOST_SHA, KMS_SHA = "a" * 64, "b" * 64
+PAIR = [f"{name}-{RPM}.x86_64" for name in ("polaris", "polaris-kms")]
+BOOT, STAGE = "c" * 64, "d" * 64
+
+
+def shell_function(name):
+    start = SOURCE.index(f"{name}() {{")
+    return SOURCE[start:SOURCE.index("\n}", start) + 2] + "\n"
+
+
+class ReleaseOffer(unittest.TestCase):
+    def check(self, manager, offer, *, release="45", arch="x86_64"):
+        code = ("set -eu\ndie() { echo \"$*\" >&2; exit 1; }\n" +
+                shell_function("valid_commit") + shell_function("read_host_beta_offer") +
+                'read_host_beta_offer\nprintf "%s %s %s" "$beta_url" "$beta_version" "$beta_suffix"')
+        return subprocess.run(["sh", "-c", code], capture_output=True, text=True,
+                              env=dict(os.environ, host_reason="", manager=manager, VERSION_ID=release,
+                                       arch=arch, host_beta_offer=offer))
+
+    def test_native_versions_and_canonical_release_only(self):
+        for manager, tail, suffix, version in (
+                ("dnf", "-|-", "fedora45-x86_64.rpm", RPM),
+                ("rpm-ostree", "-|-", "fedora45-x86_64.rpm", RPM),
+                ("pacman", f"{HOST_SHA}|{KMS_SHA}", "arch-x86_64.pkg.tar.zst", "1.5.1beta.10-1")):
+            with self.subTest(manager=manager):
+                result = self.check(manager, f"{TAG}|{HOST_SHA}|{KMS_SHA}|{tail}")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, f"https://github.com/papi-ux/polaris/releases/download/{TAG} {version} {suffix}")
+
+    def test_bad_identities_and_unsupported_routes_stop(self):
+        offer = f"{TAG}|{HOST_SHA}|{KMS_SHA}|-|-"
+        for candidate in ("", offer + "|", offer + "\n" + offer, offer.replace(TAG, TAG + "/../v1.5.0"),
+                          offer.replace(TAG, "v1.5.1-rc.10"), offer.replace(HOST_SHA, HOST_SHA.upper()),
+                          offer.replace(KMS_SHA, "f" * 63)):
+            with self.subTest(candidate=candidate):
+                self.assertNotEqual(self.check("dnf", candidate).returncode, 0)
+        for manager in ("pacman", "apt"):
+            self.assertNotEqual(self.check(manager, offer).returncode, 0)
+        self.assertNotEqual(self.check("dnf", offer, release="43").returncode, 0)
+        self.assertNotEqual(self.check("dnf", offer, arch="aarch64").returncode, 0)
+
+
+PROGRAM = shell_function("read_ostree_target").split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+
+
+class Deployment(unittest.TestCase):
+    def setUp(self):
+        self.boot = dict(booted=True, staged=False, unlocked="none", checksum=BOOT, osname="bazzite", serial=0)
+        self.boot.update({"requested-packages": ["unrelated-tool"], "requested-local-packages": [],
+                          "requested-base-removals": ["unrelated-driver"]})
+        self.status = {"transaction": None, "deployments": [self.boot]}
+        self.live, self.pending = [], []
+        self.hashes = dict(zip(PAIR, (HOST_SHA, KMS_SHA)))
+
+    def query(self, command, *, text):
+        if command == ("rpm-ostree", "status", "--json"):
+            return json.dumps(self.status)
+        if command == ("rpm-ostree", "db", "list", STAGE):
+            return "\n".join(["ostree commit: " + STAGE, *self.pending])
+        rows = self.live
+        if command[:2] == ("rpm", "--root"):
+            self.assertEqual(command[2], f"/sysroot/ostree/deploy/bazzite/deploy/{STAGE}.0")
+            command, rows = (command[0], *command[3:]), self.pending
+        self.assertEqual(command[:3], ("rpm", "-qa", "--qf"))
+        if "%{SHA256HEADER}" in command[3]:
+            return "\n".join(f"{nevra}|{self.hashes[nevra]}" for nevra in rows)
+        return "\n".join(rows)
+
+    def plan(self, kms="0"):
+        stdout = io.StringIO()
+        with patch.object(sys, "argv", ["installer", kms, "beta", RPM, ""]), \
+                patch("subprocess.check_output", side_effect=self.query), \
+                patch.object(Path, "is_file", return_value=False), contextlib.redirect_stdout(stdout):
+            exec(compile(PROGRAM, "site/install.sh:read_ostree_target", "exec"), {})
+        return stdout.getvalue().split()
+
+    def stage(self):
+        target = dict(self.boot, booted=False, staged=True, checksum=STAGE)
+        target["base-checksum"] = BOOT
+        self.status["deployments"].insert(0, target)
+        return target
+
+    def test_exact_local_pair_binds_unrelated_requests_and_base(self):
+        before = self.plan(kms="1")
+        self.assertEqual(before[8], "layer")
+        target = self.stage()
+        target["requested-local-packages"] = self.pending = PAIR
+        after = self.plan(kms="1")
+        self.assertEqual(after[8], "after-reboot")
+        self.assertEqual(before[10], after[9])
+        self.assertEqual(after[17:19], [HOST_SHA, KMS_SHA])
+        target["requested-base-removals"] = ["different-driver"]
+        self.assertNotEqual(before[10], self.plan(kms="1")[9])
+
+    def test_existing_local_or_repo_helper_follows_without_enrolling_account(self):
+        self.boot["requested-local-packages"] = self.live = PAIR
+        plan = self.plan()
+        self.assertEqual(plan[8], "now")
+        self.assertEqual(plan[11:15], ["external", "1", "polaris", "polaris-kms"])
+        self.boot["requested-local-packages"] = []
+        self.boot["requested-packages"] += ["polaris >= 1.5.0-1", "polaris-kms"]
+        plan = self.plan()
+        self.assertEqual(plan[8], "layer")
+        self.assertEqual(plan[13:15], ["polaris@>=@1.5.0-1", "polaris-kms"])
+
+    def test_ambiguous_or_image_owned_packages_remain_in_place(self):
+        self.live = PAIR[:1]
+        with self.assertRaisesRegex(SystemExit, "base image"):
+            self.plan()
+        self.boot["requested-local-packages"] = self.live
+        self.boot["requested-packages"] += ["polaris"]
+        with self.assertRaisesRegex(SystemExit, "ambiguous"):
+            self.plan()
+        self.boot["requested-packages"] = []
+        self.boot["requested-base-removals"] = ["polaris"]
+        with self.assertRaisesRegex(SystemExit, "override"):
+            self.plan()
+
+    def test_refuse_pending_removal_and_active_transaction(self):
+        self.boot["requested-local-packages"] = self.live = PAIR
+        target = self.stage()
+        target["requested-local-packages"] = self.pending = PAIR[:1]
+        with self.assertRaisesRegex(SystemExit, "removes a Polaris"):
+            self.plan()
+        self.status["transaction"] = ["busy"]
+        with self.assertRaisesRegex(SystemExit, "another rpm-ostree"):
+            self.plan()
+
+
+if __name__ == "__main__":
+    unittest.main()

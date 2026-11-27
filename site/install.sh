@@ -443,7 +443,9 @@ installed_version() {
 # invoking user, which ignores the metadata root just fetched, builds a private
 # cache and prompts for the key a second time.
 served_version() {
-  published_tag="$(curl -fsS --max-time 20 "$BASE_URL/PUBLISHED_TAG" 2>/dev/null)" || return 0
+  if [ "${1:-}" = recovery ]; then set -- --disable -fsS --connect-timeout 2 --max-time 4
+  else set -- -fsS --max-time 20; fi
+  published_tag="$(curl "$@" "$BASE_URL/PUBLISHED_TAG" 2>/dev/null)" || return 0
   case "$published_tag" in
     v[0-9]*.[0-9]*.[0-9]*) printf '%s\n' "${published_tag#v}" ;;
   esac
@@ -522,7 +524,11 @@ adding the repository, so nothing on this host was changed."
     key_root="$key_dir"
   fi
   key_file="$key_root/polaris.gpg"
-  run curl --location --fail --silent --show-error \
+  set -- curl
+  if [ "${host_channel:-stable}" = beta ] || [ -n "${return_stable_version:-}" ]; then
+    set -- curl --disable --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 30
+  fi
+  run "$@" --location --fail --silent --show-error \
     --output "$key_file" "$BASE_URL/polaris.gpg" ||
     die "could not download $BASE_URL/polaris.gpg. This stopped before importing a
 key or adding the repository, so nothing on this host was changed."
@@ -569,16 +575,20 @@ fedora_repo_file() {
     "gpgkey=file://$KEY_PATH" 'metadata_expire=6h'
 }
 
+beta_version='' beta_host_header='' beta_kms_header='' return_stable_version=''
+
 # Read one rpm-ostree snapshot. The first deployment is the boot default;
 # older entries below the booted one are rollbacks, never install targets.
 read_ostree_target() {
   need python3
-  ostree_state="$(python3 -I - "${enable_kms:-0}" <<'PY'
+  if [ "${host_channel:-stable}" = beta ]; then read_host_beta_offer; fi
+  ostree_state="$(python3 -I - "${enable_kms:-0}" "${host_channel:-stable}" "${beta_version:-}" "${return_stable_version:-}" <<'PY'
 import hashlib
 import json
 import re
 import subprocess
 import sys
+from pathlib import Path
 
 def output(*cmd):
     return subprocess.check_output(cmd, text=True)
@@ -588,7 +598,9 @@ def checksum(value):
         raise ValueError("invalid deployment checksum")
     return value
 
-selected = ("polaris", "polaris-kms") if sys.argv[1] == "1" else ("polaris",)
+names = ("polaris", "polaris-kms")
+kms, channel, beta_version, stable_floor = sys.argv[1:]
+selected = names if kms == "1" else names[:1]
 
 def selected_rpms(packages):
     matches = {}
@@ -606,6 +618,20 @@ def selected_rpms(packages):
 def identity(packages, name):
     return f"{name}-{packages[name]}" if name in packages else "-"
 
+def package_headers(root, versions):
+    args = ["rpm"] + (["--root", str(root)] if root else [])
+    rows = output(*args, "-qa", "--qf", "%{NEVRA}|%{SHA256HEADER}\\n", *selected).splitlines()
+    hashes = {}
+    for row in rows:
+        nevra, digest = row.split("|")
+        name, = selected_rpms([nevra])
+        if name in hashes or selected_rpms([nevra])[name] != versions.get(name):
+            raise ValueError("RPM headers differ from the deployment inventory")
+        hashes[name] = checksum(digest)
+    if set(hashes) != set(versions):
+        raise ValueError("incomplete deployment RPM headers")
+    return hashes
+
 try:
     status = json.loads(output("rpm-ostree", "status", "--json"))
     if status["transaction"] is not None:
@@ -622,6 +648,14 @@ try:
         raise ValueError("a live change is in progress or the staged deployment is locked")
     boot_id, target_id = checksum(boot["checksum"]), checksum(target["checksum"])
     pristine = boot["unlocked"] == "none" and not boot.get("live-replaced")
+    local_requests = target.get("requested-local-packages", [])
+    if not isinstance(local_requests, list) or not all(isinstance(row, str) for row in local_requests):
+        raise ValueError("invalid local package requests")
+    local_beta = any(re.fullmatch(r"polaris-(?:0:)?[0-9]+\.[0-9]+\.[0-9]+~beta\.[0-9]+-1\.x86_64", row)
+                     for row in local_requests)
+    inspect_layer = channel == "beta" or bool(stable_floor) or local_beta
+    if inspect_layer:
+        selected = names
     # Querying all matching RPMs succeeds with zero rows for an absent package.
     # A failed database read must never be interpreted as permission to install.
     installed = output("rpm", "-qa", "--qf", "%{NEVRA}\\n", *selected).splitlines()
@@ -636,6 +670,8 @@ try:
             raise ValueError("could not read the staged RPM inventory")
         staged = selected_rpms(row.strip() for row in rows[1:])
     target_rpms = staged if waiting else live
+    if inspect_layer and kms != "1" and not any("polaris-kms" in pkgs for pkgs in (live, staged)):
+        selected = names[:1]
     missing = [name for name in selected if name not in target_rpms]
     if missing:
         action = "layer"
@@ -657,12 +693,83 @@ try:
             or len(set(requested)) != len(requested)):
         raise ValueError("invalid package requests")
     context["base"] = checksum(target.get("base-checksum", target_id))
-    def binding(requests):
+    def binding(requests, local):
         context["requested-packages"] = sorted(requests)
+        if "requested-local-packages" in context or local:
+            context["requested-local-packages"] = sorted(local)
         return hashlib.sha256(json.dumps(context, sort_keys=True).encode()).hexdigest()
+    before = binding(requested, local_requests)
+    normal_after = set(requested).union(missing)
+    local_after = set(local_requests)
+    def repo_requests(name):
+        return [r for r in requested if r == name or re.fullmatch(re.escape(name) + r" >= [0-9]+\.[0-9]+\.[0-9]+-1", r)]
+    replace = {}
+    for name in names:
+        rows = repo_requests(name)
+        if len(rows) == 1:
+            replace[name] = rows[0]
+    live_hashes, target_hashes = {}, {}
+    recovery = "-"
+    if inspect_layer:
+        if waiting and (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", target["osname"])
+                        or type(target["serial"]) is not int or target["serial"] < 0):
+            raise ValueError("unknown staged deployment directory")
+        root = Path("/sysroot/ostree/deploy") / target["osname"] / "deploy" / f'{target_id}.{target["serial"]}' if waiting else None
+        live_hashes = package_headers(None, live)
+        target_hashes = package_headers(root, target_rpms) if waiting else live_hashes
+        local = selected_rpms(local_requests)
+        if len(local_requests) != len(set(local_requests)):
+            raise ValueError("duplicate local RPM requests")
+        if local_beta:
+            # Only reclaim packages whose installed immutable RPM headers match
+            # a receipt from this installer's publisher-verified transaction.
+            recovery = "external"
+            receipt = Path("/var/lib/polaris-installer/host-beta")
+            expected = "|".join(value for name in names for value in
+                                (identity(target_rpms, name), target_hashes.get(name, "-")))
+            if receipt.is_file() and receipt.stat().st_uid == 0 and not receipt.stat().st_mode & 0o022:
+                if receipt.read_text().strip() == expected and local == target_rpms:
+                    recovery = target_rpms["polaris"].removesuffix(".x86_64")
+        if channel == "beta" or stable_floor:
+            if boot["unlocked"] != "none" or target["unlocked"] != "none":
+                raise ValueError("the deployment has unlocked RPM state")
+            if waiting and set(live) - set(staged):
+                raise ValueError("the pending deployment already removes a Polaris package; boot it first")
+            normal_after = set(requested)
+            target_version = (beta_version if channel == "beta" else stable_floor) + ".x86_64"
+            satisfied = True
+            for name in selected:
+                # An override belongs to the operating system's base image.
+                # A Beta selection only authorizes changes to package layers.
+                overrides = {k: v for k, v in target.items() if k.startswith("requested-base-") or
+                             k == "requested-local-fileoverride-packages"}
+                if re.search(r'"' + re.escape(name) + r'(?:"|-(?:[0-9]+:)?[0-9])', json.dumps(overrides)):
+                    raise ValueError(f"an existing base override owns {name}")
+                ordinary = repo_requests(name)
+                if name in local:
+                    if ordinary or local[name] != target_rpms.get(name):
+                        raise ValueError(f"ambiguous local and repository layer for {name}")
+                    replace[name] = name
+                    local_after.remove(identity(local, name))
+                elif len(ordinary) == 1:
+                    replace[name] = ordinary[0]
+                    normal_after.remove(ordinary[0])
+                elif ordinary or name in target_rpms:
+                    raise ValueError(f"{name} is supplied by the base image, an override, or another request")
+                if channel == "beta":
+                    local_after.add(f"{name}-{target_version}")
+                    satisfied &= local.get(name) == target_version
+                else:
+                    request = f"{name} >= {stable_floor}"
+                    normal_after.add(request)
+                    satisfied &= ordinary == [request] and target_rpms.get(name) == target_version
+            if not satisfied:
+                action, missing = "layer", list(selected)
     fields = (boot_id, target_id if waiting else "-", identity(live, "polaris"), identity(staged, "polaris"),
               identity(live, "polaris-kms"), identity(staged, "polaris-kms"), int(pristine), action,
-              binding(requested), binding(set(requested).union(missing)), *missing)
+              before, binding(normal_after, local_after), recovery, int("polaris-kms" in selected),
+              *(replace.get(name, "-").replace(" ", "@") for name in names),
+              *(h.get(name, "-") for h in (live_hashes, target_hashes) for name in names), *missing)
     review = json.dumps((fields, boot["unlocked"], boot.get("live-replaced"))).encode()
     print(hashlib.sha256(review).hexdigest(), *fields)
 except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, IndexError) as exc:
@@ -670,7 +777,8 @@ except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, In
 PY
 )" || die 'Deployment state is unknown. Polaris installation stopped.'
   read -r deployment_review boot_checksum pending_checksum boot_rpm pending_rpm boot_kms pending_kms pristine_boot \
-    ostree_action layer_base expected_layer_base missing_packages <<EOF
+    ostree_action layer_base expected_layer_base local_beta_recovery layer_kms replace_host replace_kms \
+    boot_host_header boot_kms_header target_host_header target_kms_header missing_packages <<EOF
 $ostree_state
 EOF
   boot_packages="$boot_rpm" pending_packages="$pending_rpm"
@@ -728,6 +836,9 @@ complete_ostree_package() {
     host_result="$pending_packages staged for the next boot"
   fi
   say "Polaris: $host_result."
+  if [ "${host_channel:-stable}" = beta ]; then
+    note 'This release uses local RPM layers. Choose Stable again when its release catches up to resume repository updates.'
+  fi
   if [ "$run_setup" -eq 0 ]; then
     say 'Package only. Host setup and desktop startup are skipped.'
     return 0
@@ -745,16 +856,43 @@ layer_ostree_package() {
   fi
   before_boot="$boot_checksum" before_pending="$pending_checksum" expected_base="$expected_layer_base" before_pristine="$pristine_boot"
   before_packages="$boot_packages"
-  # The deployment reader emits only missing names from its fixed package list.
-  # shellcheck disable=SC2086
-  sudo_run_live rpm-ostree install --idempotent $missing_packages
+  if [ "$#" -eq 0 ]; then
+    # The deployment reader emits only missing names from its fixed package list.
+    # shellcheck disable=SC2086
+    set -- --idempotent $missing_packages
+  else
+    for request in "$replace_kms" "$replace_host"; do
+      [ "$request" = - ] || set -- "--uninstall=$(printf '%s' "$request" | tr '@' ' ')" "$@"
+    done
+  fi
+  if [ -n "${return_stable_version:-}" ]; then
+    # Check which signed repo supplied *each* solved RPM before switching
+    # local requests. Cache-only labels every cached RPM @commandline and
+    # loses repository provenance. Both operations use the native EVR floor.
+    show_command "${SUDO:+$SUDO }rpm-ostree install --dry-run $(command_words "$@")"
+    if [ "$dry_run" -eq 0 ]; then
+      resolution=$(LC_ALL=C ${SUDO:+$SUDO} rpm-ostree install --dry-run "$@") || die 'Could not resolve the Stable repository layers. The local Beta was kept.'
+      log_line "$resolution"
+      for name in $missing_packages; do
+        printf '%s\n' "$resolution" | grep -Fxq "  $name-$return_stable_version.x86_64 (polaris)" ||
+          die 'The signed Polaris repository does not resolve to the reviewed Stable packages. The local Beta was kept.'
+      done
+      read_ostree_target
+      [ "$ostree_state" = "$reviewed_state" ] || die 'The deployment changed before the Stable switch. Review it again.'
+    fi
+  fi
+  sudo_run_live rpm-ostree install "$@" || return "$?"
   if [ "$dry_run" -eq 1 ]; then
-    if [ "$before_pending" = - ] && [ "$pristine_boot" -eq 1 ]; then
+    if [ "${host_channel:-stable}" = beta ]; then
+      show_command "${SUDO:+$SUDO }install -D -m 0644 $(command_words "$key_root/host-beta") /var/lib/polaris-installer/host-beta"
+    fi
+    if [ "$before_pending" = - ] && [ "$pristine_boot" -eq 1 ] &&
+       { [ "${host_channel:-stable}" = stable ] && [ -z "${return_stable_version:-}" ] || [ "$boot_rpm" = - ]; }; then
       note 'For additions only, apply the verified staged commit to this boot:'
       show_command "${SUDO:+$SUDO }rpm-ostree apply-live --target <verified staged checksum>"
       note 'Verify that the installed Polaris RPMs match the staged RPMs.'
     else
-      note 'Keep the pending changes for the next boot.'
+      note 'Keep the staged packages and finish after the next boot.'
     fi
     [ "$run_setup" -eq 1 ] || return 0
     step 4 'Host setup'
@@ -769,6 +907,7 @@ layer_ostree_package() {
     die 'The layering transaction returned without a verified staged Polaris RPM for every selected package.'
   [ "$expected_base" = "$layer_base" ] ||
     die 'The base image or other package requests changed during layering. Review the pending deployment before continuing.'
+  if [ "${host_channel:-stable}" = beta ]; then record_host_beta_layer; fi
   step_done "$pending_packages staged"
   if [ "$ostree_action" = now ]; then
     complete_ostree_package now
@@ -782,6 +921,7 @@ layer_ostree_package() {
       [ "$ostree_state" = "$verified_state" ] || die 'The staged deployment changed before live apply. Review the installer again.'
       sudo_run_live rpm-ostree apply-live --target "$verified_commit"
       read_ostree_target
+      if [ "${host_channel:-stable}" = beta ]; then check_beta_layer; fi
       [ "$boot_checksum" = "$before_boot" ] && [ "$pending_checksum" = "$verified_commit" ] &&
         [ "$layer_base" = "$expected_base" ] && [ "$pending_packages" = "$verified_packages" ] &&
         [ "$boot_packages" = "$verified_packages" ] || die "Live apply returned, but the booted system and staged $verified_packages could not be verified."
@@ -791,6 +931,55 @@ layer_ostree_package() {
     note 'The transaction also replaces or removes packages. It takes effect on the next boot.'
   fi
   complete_ostree_package after-reboot "$pending_checksum"
+}
+
+# A local RPM layer stays pinned across OS upgrades. Switch a verified
+# installer-owned Beta back to ordinary repository updates when Stable catches
+# up. The native floor also protects against older cached repository data.
+install_ostree_selection() {
+  if [ "${host_channel:-stable}" = beta ]; then
+    install_host_beta
+    return
+  fi
+  case "$local_beta_recovery" in
+    -) ;;
+    external)
+      note 'Keeping the existing local Polaris Beta. Its origin could not be matched to this installer.'
+      [ "$ostree_action" != layer ] || die 'Use the matching Beta for a new KMS helper.' ;;
+    *)
+      stable=$(served_version recovery)
+      case "$stable" in *[!0-9.]*) stable='' ;; esac
+      if printf '%s\n' "$stable" | LC_ALL=C grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' &&
+        [ "$(rpm_newer "$local_beta_recovery" "$stable-1")" = 0 ]; then
+        return_stable_version="$stable-1"
+        for rpm_identity in "$boot_rpm" "$pending_rpm" "$boot_kms" "$pending_kms"; do
+          [ "$rpm_identity" != - ] || continue
+          evr=${rpm_identity#polaris-}; evr=${evr#kms-}
+          [ "$(rpm_newer "${evr%.x86_64}" "$return_stable_version")" = 0 ] ||
+            die 'A newer booted or staged Polaris package was kept.'
+        done
+        # Re-read with the expected repository requests, preserving the
+        # already-reviewed deployment and source receipt across the fetch.
+        confirmed_base=$layer_base confirmed_boot=$boot_checksum confirmed_pending=$pending_checksum confirmed_recovery=$local_beta_recovery
+        read_ostree_target
+        [ "$layer_base|$boot_checksum|$pending_checksum|$local_beta_recovery" = "$confirmed_base|$confirmed_boot|$confirmed_pending|$confirmed_recovery" ] ||
+          die 'The deployment changed before the Stable switch. Review it again.'
+        note "Switch the local Polaris Beta to signed Stable $stable and follow future repository updates."
+        check_fedora_key
+        configure_fedora_repo
+        set -- "polaris >= $return_stable_version"
+        [ "$layer_kms" = 0 ] || set -- "$@" "polaris-kms >= $return_stable_version"
+        layer_ostree_package "$@"
+        return
+      fi
+      note 'Keeping the installed local Polaris Beta. Run Stable again when a matching or newer Stable release is available.'
+      [ "$ostree_action" != layer ] || die 'Use the matching Beta for a new KMS helper.' ;;
+  esac
+  case "$ostree_action" in
+    now) complete_ostree_package now ;;
+    after-reboot) complete_ostree_package after-reboot "$pending_checksum" ;;
+    layer) install_fedora ;;
+  esac
 }
 
 # A successful transaction alone does not prove the optional helper can be
@@ -948,10 +1137,10 @@ read_arch_section() {
 }
 
 configure_arch_repo() {
-  step 1 'Signing key' "pinned fingerprint $FINGERPRINT"
   if [ "$#" -eq 1 ]; then
     sudo_run pacman-key --add "$1"
   else
+    step 1 'Signing key' "pinned fingerprint $FINGERPRINT"
     show_command "curl -fsSL $BASE_URL/polaris.gpg | ${SUDO:+$SUDO }pacman-key --add -"
     [ "$dry_run" -eq 1 ] || logged 0 arch_add_key
   fi
@@ -1037,7 +1226,7 @@ EOF
 }
 
 fetch_host_asset() {
-  run curl --proto '=https' --proto-redir '=https' --location --fail --silent --show-error \
+  run curl --disable --proto '=https' --proto-redir '=https' --location --fail --silent --show-error \
     --connect-timeout 10 --max-time 300 --output "$key_root/$1" "$beta_url/$1" ||
     die "Could not download $1 for $beta_tag."
   show_command "sha256sum $(command_words "$key_root/$1")"
@@ -1051,7 +1240,9 @@ prepare_arch_beta_key() {
   need gpg
   need bsdtar
   need vercmp
+  need pacman-conf
   read_arch_section
+  step 1 'Signing key' "pinned fingerprint $FINGERPRINT"
   if [ "$dry_run" -eq 1 ]; then key_root="${TMPDIR:-/tmp}/polaris-beta.XXXXXX"
   else
     key_dir=$(mktemp -d "${TMPDIR:-/tmp}/polaris-beta.XXXXXX") || die 'Could not prepare the release verification directory.'
@@ -1060,7 +1251,7 @@ prepare_arch_beta_key() {
   fi
   key_file="$key_root/pinned.gpg"
   run mkdir -m 0700 "$key_root/gnupg"
-  run curl --proto '=https' --proto-redir '=https' -fsSL --output "$key_root/polaris.gpg" "$BASE_URL/polaris.gpg"
+  run curl --disable --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 30 -fsSL --output "$key_root/polaris.gpg" "$BASE_URL/polaris.gpg"
   run gpg --no-options --batch --homedir "$key_root/gnupg" --import "$key_root/polaris.gpg"
   # Only this exact primary key is exported for pacman. Signatures below
   # also have to verify against it, even if the download contained extra keys.
@@ -1084,6 +1275,8 @@ verify_beta_asset() {
         value=$(printf '%s\n' "$pkginfo" | grep "^${field%% = *} = " || :)
         [ "$value" = "$field" ] || die "$beta_asset has unexpected package metadata (expected $field)."
       done
+      bsdtar -xOf "$beta_file" .MTREE > "$key_root/$beta_pkg.mtree" && [ -s "$key_root/$beta_pkg.mtree" ] ||
+        die "The signed file manifest is missing from $beta_asset."
     fi
   else
     run rpmkeys --root "$key_root" --noplugins --define '_pkgverify_level all' --checksig "$beta_file" ||
@@ -1121,16 +1314,57 @@ read_beta_inventory() {
   while read -r name installed ignored; do
     [ -n "$name" ] || continue
     [ "$name" != polaris-kms ] || beta_want_kms=1
-    if [ "$manager" = pacman ]; then newer=$(vercmp "$installed" "$beta_version")
-    else
-      newer=$(BETA_INSTALLED="$installed" BETA_WANTED="0:$beta_version" rpm --eval \
-        '%{lua:print(rpm.ver(os.getenv("BETA_INSTALLED")) > rpm.ver(os.getenv("BETA_WANTED")) and 1 or 0)}')
-    fi
-    case "$newer" in 0|-1) ;; 1) die "Installed $name $installed is newer than $beta_tag. It was kept." ;;
-      *) die 'Could not compare the installed and selected Polaris versions.' ;; esac
+    check_beta_version "$name" "$installed"
   done <<EOF
 $beta_inventory
 EOF
+}
+
+rpm_newer() {
+  BETA_INSTALLED="$1" BETA_WANTED="$2" rpm --eval \
+    '%{lua:print(rpm.ver(os.getenv("BETA_INSTALLED")) > rpm.ver(os.getenv("BETA_WANTED")) and 1 or 0)}'
+}
+
+check_beta_version() {
+  if [ "$manager" = pacman ]; then newer=$(vercmp "$2" "$beta_version")
+  else newer=$(rpm_newer "$2" "0:$beta_version"); fi
+  case "$newer" in 0|-1) ;; 1) die "Installed or staged $1 $2 is newer than $beta_tag. It was kept." ;;
+    *) die 'Could not compare the installed and selected Polaris versions.' ;; esac
+}
+
+check_beta_layer_rpm() {
+  [ "$2" != - ] || return 0
+  evra=${2#"$1"-}
+  check_beta_version "$1" "${evra%.x86_64}"
+  if [ -n "$4" ] && [ "$evra" = "$beta_version.x86_64" ] && [ "$3" != "$4" ]; then
+    die "$2 has different package contents in this deployment. Review it before replacing it."
+  fi
+}
+
+check_beta_layer() {
+  check_beta_layer_rpm polaris "$boot_rpm" "$boot_host_header" "${beta_host_header:-}"
+  check_beta_layer_rpm polaris-kms "$boot_kms" "$boot_kms_header" "${beta_kms_header:-}"
+  check_beta_layer_rpm polaris "$pending_rpm" "$target_host_header" "${beta_host_header:-}"
+  check_beta_layer_rpm polaris-kms "$pending_kms" "$target_kms_header" "${beta_kms_header:-}"
+}
+
+record_host_beta_layer() {
+  check_beta_layer
+  if [ "$dry_run" -eq 1 ]; then
+    if [ "$local_beta_recovery" != "$beta_version" ]; then
+      show_command "${SUDO:+$SUDO }install -D -m 0644 $(command_words "$key_root/host-beta") /var/lib/polaris-installer/host-beta"
+    fi
+    return 0
+  fi
+  if [ "$pending_checksum" = - ]; then target_rpm=$boot_rpm target_kms=$boot_kms
+  else target_rpm=$pending_rpm target_kms=$pending_kms; fi
+  [ "$target_rpm" = "polaris-$beta_version.x86_64" ] && [ "$target_host_header" = "$beta_host_header" ] &&
+    { [ "$layer_kms" = 0 ] || { [ "$target_kms" = "polaris-kms-$beta_version.x86_64" ] && [ "$target_kms_header" = "$beta_kms_header" ]; }; } ||
+    die 'The target deployment does not contain the signed Beta RPMs. Host setup was skipped.'
+  if [ "$local_beta_recovery" != "$beta_version" ]; then
+    printf '%s|%s|%s|%s\n' "$target_rpm" "$target_host_header" "$target_kms" "$target_kms_header" > "$key_root/host-beta"
+    sudo_run install -D -m 0644 "$key_root/host-beta" /var/lib/polaris-installer/host-beta
+  fi
 }
 
 verify_beta_rpm_headers() {
@@ -1148,17 +1382,35 @@ EOF
 install_host_beta() {
   need sha256sum
   read_host_beta_offer
-  if [ "$manager" = rpm-ostree ]; then die 'The local Beta layer could not be verified for this deployment.'; fi
-  read_beta_inventory
-  reviewed_inventory=$beta_inventory
+  if [ "$manager" = rpm-ostree ]; then
+    check_beta_layer
+    beta_want_kms=$layer_kms
+    before_verification=$ostree_state
+  else
+    read_beta_inventory
+    reviewed_inventory=$beta_inventory
+  fi
   if [ "$manager" = pacman ]; then prepare_arch_beta_key; else check_fedora_key; fi
   host_asset="Polaris-$beta_suffix" kms_asset="Polaris-kms-$beta_suffix"
-  step 2 'Verify release packages' "$beta_tag"
+  note "Verify the public Polaris $beta_tag release packages."
   verify_beta_asset polaris "$host_asset" "$host_sha" "$host_sig"
   set -- "$key_root/$host_asset"
   if [ "$beta_want_kms" -eq 1 ]; then
     verify_beta_asset polaris-kms "$kms_asset" "$kms_sha" "$kms_sig"
     set -- "$@" "$key_root/$kms_asset"
+  fi
+  if [ "$manager" = rpm-ostree ]; then
+    read_ostree_target
+    [ "$ostree_state" = "$before_verification" ] || die 'The deployment changed while verifying Polaris Beta. Review it again.'
+    check_beta_layer
+    if [ "$ostree_action" = layer ]; then
+      configure_fedora_repo
+      layer_ostree_package "$@"
+    else
+      record_host_beta_layer
+      complete_ostree_package "$ostree_action" "$pending_checksum"
+    fi
+    return
   fi
   if [ "$dry_run" -eq 0 ]; then
     read_beta_inventory
@@ -1167,6 +1419,10 @@ install_host_beta() {
   fi
   if [ "$manager" = dnf ]; then
     configure_fedora_repo
+    if [ "$dry_run" -eq 0 ]; then
+      read_beta_inventory
+      [ "$beta_inventory" = "$reviewed_inventory" ] || die 'The installed Polaris packages changed before the DNF transaction. Review the installer again.'
+    fi
     step 3 'Packages' "installing Polaris $beta_tag"
     sudo_run_live dnf install -y --no-allow-downgrade --setopt=localpkg_gpgcheck=1 "$@" || return "$?"
   else
@@ -1182,6 +1438,15 @@ install_host_beta() {
     beta_conf="$key_root/pacman-beta.conf"
     [ "$dry_run" -eq 1 ] || printf '%s\n' '[options]' 'Include = /etc/pacman.conf' '[options]' 'LocalFileSigLevel = Required TrustedOnly' > "$beta_conf"
     sudo_run_live pacman --config "$beta_conf" -U --noconfirm "$@" || return "$?"
+    if [ "$dry_run" -eq 0 ]; then
+      pacman_db=$(pacman-conf DBPath) || die 'Could not read the pacman database location.'
+      for name in polaris polaris-kms; do
+        [ -f "$key_root/$name.mtree" ] || continue
+        archived=$(sha256sum < "$key_root/$name.mtree") &&
+          installed=$(sha256sum < "${pacman_db%/}/local/$name-$beta_version/mtree") &&
+          [ "$archived" = "$installed" ] || die "The installed $name file manifest differs from the signed release."
+      done
+    fi
   fi
   if [ "$dry_run" -eq 0 ]; then
     read_beta_inventory
@@ -1519,6 +1784,18 @@ remove_host() {
   # shellcheck disable=SC2086
   set -- $targets
   if [ "$ostree" -eq 1 ]; then
+    if [ -f /var/lib/polaris-installer/host-beta ]; then
+      # Recovery uses a native version floor which remains the layer's request
+      # name on later OS upgrades. Use the exact request on removal too.
+      read_ostree_target
+      [ "$pending_checksum" = - ] || die 'The deployment changed before removing Polaris. Review it again.'
+      set --
+      for pkg in $targets; do
+        case "$pkg" in polaris) req=$replace_host ;; polaris-kms) req=$replace_kms ;; esac
+        [ "$req" != - ] || req=$pkg
+        set -- "$@" "$(printf '%s' "$req" | tr '@' ' ')"
+      done
+    fi
     sudo_run_live rpm-ostree uninstall "$@"
     [ "$dry_run" -eq 0 ] || return 0
     deployment_status
@@ -3336,8 +3613,6 @@ run_selection() {
         [ "$pending" -eq 0 ] || die 'A deployment is already pending. Review rpm-ostree status and boot it before changing Polaris.'
       fi
       remove_host
-    elif [ "$manager" = rpm-ostree ] && [ "${host_channel:-stable}" = beta ]; then
-      install_host_beta
     elif [ "$manager" = rpm-ostree ]; then
       read_ostree_target
       if [ -n "${reviewed_ostree_state:-}" ] && [ "$ostree_state" != "$reviewed_ostree_state" ]; then
@@ -3348,16 +3623,12 @@ run_selection() {
       else
         note "Keep the pending deployment: $pending_checksum (Polaris: $pending_packages)."
       fi
-      if [ "${enable_kms:-0}" -eq 1 ] && [ "$review_only" -eq 1 ]; then
+      if { [ "${enable_kms:-0}" -eq 1 ] || [ "${host_channel:-stable}" = beta ] || [ "$local_beta_recovery" != - ]; } && [ "$review_only" -eq 1 ]; then
         # Apply compares the two command previews. Even when both would defer
         # to the same stage, a changed boot or request set requires review.
         note "Deployment review ID: $deployment_review"
       fi
-      case "$ostree_action" in
-        now) complete_ostree_package now ;;
-        after-reboot) complete_ostree_package after-reboot "$pending_checksum" ;;
-        layer) install_fedora ;;
-      esac
+      install_ostree_selection
     else
       installed_before="$(installed_version polaris)"
       [ "$review_only" -eq 0 ] || say "Polaris in the booted system: ${installed_before:-absent}."
