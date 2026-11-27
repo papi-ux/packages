@@ -2401,7 +2401,9 @@ host_options() {
     say '         Start at boot and keep account services running after sign-out.'
     say '  3      Done'
     [ "$run_setup" -eq 1 ] || say 'Selecting either option also includes host input setup.'
-    if [ "$manager" = rpm-ostree ]; then say 'KMS needs a Polaris build that supports account setup on this system.'; fi
+    if [ "$manager" = rpm-ostree ]; then
+      say 'On image-based hosts, KMS needs a newer host package than the original Polaris 1.5.0.'
+    fi
     say 'Up/Down to choose. Enter or Space toggles an option. Done returns to review.'
     case "$focus" in k) focus_label='KMS capture' ;; s) focus_label='startup before sign-in' ;; d) focus_label=Done ;; esac
     answer "Host options [Enter = $focus_label, 1/2/3, b = back, q = quit]:" "$focus" \
