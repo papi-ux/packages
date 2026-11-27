@@ -1539,8 +1539,22 @@ manage_nova() {
 # Keep the same completion code for this boot and the next desktop login.
 # The original script may have arrived through curl and have no pathname.
 finish_ostree_host() {
+  case "${enable_kms:-0}:${enable_headless:-0}" in
+    0:0) case "$1" in options-*) return 0 ;; esac ;;
+    0:1|1:0|1:1) ;;
+    *) die 'Invalid host options.' ;;
+  esac
   if [ "$dry_run" -eq 1 ]; then
-    note 'Set up input, start the Polaris desktop service and check its local console.'
+    case "$1" in
+      options-*) note 'Apply the selected host options for your account.' ;;
+      *) note 'Set up input, start the Polaris desktop service and check its local console.' ;;
+    esac
+    if [ "${enable_kms:-0}${enable_headless:-0}" != 00 ]; then
+      set -- /usr/bin/polaris --setup-host
+      [ "${enable_kms:-0}" -eq 0 ] || set -- "$@" --enable-kms
+      [ "${enable_headless:-0}" -eq 0 ] || set -- "$@" --enable-headless-boot
+      show_command "sudo -H $(command_words "$@")"
+    fi
     note 'If a reboot is needed, finish automatically at the next desktop login.'
     return 0
   fi
@@ -1553,6 +1567,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import shutil
 import subprocess
@@ -1561,9 +1576,12 @@ import tempfile
 import time
 
 POLARIS = "/usr/bin/polaris"
+KMS = "/usr/libexec/polaris/polaris-kms"
 UNIT = "polaris.service"
 MARKER = "X-Polaris-Installer=true"
 DEPLOYMENT = "X-Polaris-Deployment="
+PLAN = "X-Polaris-Setup="
+BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
 home = Path.home()
 user_config = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
 user_state = Path(os.environ.get("XDG_STATE_HOME") or home / ".local/state") / "polaris-installer"
@@ -1573,6 +1591,10 @@ mode, target, guided = sys.argv[1:4]
 log_path = sys.argv[4] if len(sys.argv) > 4 else ""
 interactive = guided == "1"
 star, check = sys.argv[5:7] if len(sys.argv) >= 7 else ("", "[ok] ")
+kms, headless, manager = sys.argv[7:10] if len(sys.argv) >= 10 else ("0", "0", "")
+next_deployment = sys.argv[10] if len(sys.argv) > 10 else "-"
+uid = os.geteuid()
+restart_pending = False
 
 
 def run(*args, check=True):
@@ -1604,23 +1626,37 @@ def append_log(text):
             pass
 
 
-def queued_target():
-    if desktop.is_file():
+def queued_job():
+    if not desktop.is_symlink() and desktop.is_file():
         lines = desktop.read_text().splitlines()
         if MARKER in lines:
-            return next((line[len(DEPLOYMENT):] for line in lines if line.startswith(DEPLOYMENT)), None)
-    return None
+            deployment = next((line[len(DEPLOYMENT):] for line in lines if line.startswith(DEPLOYMENT)), None)
+            data = next((line[len(PLAN):] for line in lines if line.startswith(PLAN)), "{}")
+            plan = json.loads(data)
+            if not isinstance(plan, dict):
+                raise ValueError("The saved Polaris host options could not be read.")
+            return deployment, plan
+    return None, {}
 
 
-def clear_login_job(completed):
-    if queued_target() == completed:
+def clear_login_job(completed, plan):
+    if queued_job() == (completed, plan):
         desktop.unlink()
-        helper.unlink(missing_ok=True)
+        if our_helper():
+            helper.unlink()
 
 
-def queue_for_login(deployment):
-    if desktop.exists() and queued_target() is None:
+def our_helper():
+    return not helper.is_symlink() and helper.is_file() and (
+        f'MARKER = "{MARKER}"'.encode() in helper.read_bytes().splitlines())
+
+
+def queue_for_login(deployment, plan):
+    previous, _ = queued_job()
+    if os.path.lexists(desktop) and previous is None:
         raise RuntimeError(f"A different desktop entry already exists at {desktop}.")
+    if os.path.lexists(helper) and not our_helper():
+        raise RuntimeError(f"A different file already exists at {helper}.")
     if any(ord(ch) < 32 for ch in str(helper)):
         raise ValueError("The desktop state directory contains a control character.")
     atomic_write(helper, Path(__file__).read_bytes(), 0o700)
@@ -1629,12 +1665,16 @@ def queue_for_login(deployment):
     argument = argument.replace("\\", "\\\\").replace("%", "%%")
     entry = ("[Desktop Entry]\nType=Application\nName=Finish Polaris Setup\n"
              f'Exec=/usr/bin/python3 -I "{argument}" login {deployment} 1\n'
-             f"Terminal=true\n{MARKER}\n{DEPLOYMENT}{deployment}\n")
+             f"Terminal=true\n{MARKER}\n{DEPLOYMENT}{deployment}\n"
+             f"{PLAN}{json.dumps(plan, separators=(',', ':'))}\n")
     atomic_write(desktop, entry.encode(), 0o600)
-    if deployment == "desktop":
-        print("Polaris will finish setup at your next desktop login.")
-    else:
-        print("Restart when you are ready. Polaris will finish setup when you sign back in.")
+
+
+def admin_setup(*options):
+    sudo = ["sudo"] if interactive else ["sudo", "-n"]
+    # sudo reads its password from the controlling terminal, including under curl | sh.
+    # Only elevate the package's absolute entry point, never this saved login program.
+    return run(*sudo, "-H", POLARIS, "--setup-host", *options).stdout
 
 
 def setup_input():
@@ -1644,8 +1684,7 @@ def setup_input():
     if os.geteuid() == 0 or "host setup requires root" not in result.stdout.lower():
         raise RuntimeError(result.stdout.strip() or "Polaris could not check host input.")
     print("Applying the packaged input rules.", flush=True)
-    sudo = ["sudo"] if interactive else ["sudo", "-n"]
-    return run(*sudo, "-H", POLARIS, "--setup-host").stdout
+    return admin_setup()
 
 
 def console_port():
@@ -1713,41 +1752,7 @@ def console_ready(port):
     return False
 
 
-def start_desktop():
-    if mode == "login" and queued_target() != target:
-        return
-    if mode == "login" and target != "desktop":
-        deployments = json.loads(run("rpm-ostree", "status", "--json").stdout)["deployments"]
-        if not any(row.get("booted") and row.get("checksum") == target for row in deployments):
-            if any(row.get("staged") and row.get("checksum") == target for row in deployments):
-                print("The Polaris deployment is still waiting for a restart.")
-            else:
-                clear_login_job(target)
-                print("The selected Polaris deployment was replaced. Setup was cancelled.")
-            return
-    if run("rpm", "-q", "--quiet", "polaris", check=False).returncode:
-        if mode == "login":
-            clear_login_job(target)
-        raise RuntimeError("The selected Polaris package is unavailable on this boot.")
-    details = setup_input()
-    append_log(details)
-    for line in details.splitlines():
-        if line.startswith("Start Polaris directly with `polaris`"):
-            continue
-        if log_path and re.match(r"^\[\d{4}-\d\d-\d\d [\d:.]+\]: Info: ", line):
-            continue
-        print(line)
-    print("Host input setup complete.")
-    if os.geteuid() == 0:
-        print("System setup finished. Sign in as the desktop user to start Polaris.")
-        return
-    manager = run("systemctl", "--user", "daemon-reload", check=False)
-    if manager.returncode:
-        if mode == "now" and any(reason in manager.stdout.lower() for reason in
-                                 ("connect to", "no medium", "not been booted")):
-            queue_for_login("desktop")
-            return
-        raise RuntimeError(manager.stdout.strip() or "The desktop service manager is unavailable.")
+def start_desktop(deployment, plan, keep_job=False):
     port = console_port()
     if console_ready(port):
         # An instance launched by the player may already be streaming.
@@ -1760,10 +1765,11 @@ def start_desktop():
                 raise RuntimeError(f"The Polaris console did not answer on local port {port}.")
             time.sleep(0.5)
     url = f"https://localhost:{port}/"
-    completed = target or "desktop"
-    if mode == "now" and queued_target() == "desktop":
-        completed = "desktop"
-    clear_login_job(completed)
+    if not keep_job:
+        completed = deployment
+        if mode == "now" and not plan and queued_job() == ("desktop", {}):
+            completed = "desktop"
+        clear_login_job(completed, plan)
     if star and sys.stdout.isatty():
         print(star, end="", flush=True)
         time.sleep(0.08)
@@ -1780,34 +1786,313 @@ def start_desktop():
             print(f"Open {url} in your desktop browser.")
 
 
-try:
-    if mode not in ("now", "after-reboot", "login") or (
-        mode != "now" and target != "desktop" and not re.fullmatch(r"[a-f0-9]{64}", target)
-    ):
+def service_state():
+    result = run("systemctl", "--user", "show", UNIT,
+                 "--property=LoadState,ActiveState,MainPID,ExecStart,InvocationID")
+    props = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+    if props.get("LoadState") != "loaded" or not props.get("ActiveState"):
+        raise RuntimeError("The Polaris user service is unavailable or masked.")
+    return props
+
+
+def current_helper(props):
+    if props.get("ActiveState") == "active" and props.get("MainPID", "").isdigit():
+        try:
+            return os.readlink(f"/proc/{props['MainPID']}/exe") == KMS
+        except OSError:
+            # File capabilities can hide this link from the account running the helper.
+            pass
+    return False
+
+
+def confirm_restart():
+    if interactive:
+        try:
+            with open("/dev/tty") as tty, open("/dev/tty", "w") as prompt:
+                print("Restart Polaris now to use the DRM/KMS helper? "
+                      "This disconnects any active stream. [y/N] ", end="", file=prompt, flush=True)
+                return tty.readline().strip().lower() in ("y", "yes")
+        except OSError:
+            pass
+    return False
+
+
+def manager_invocation():
+    value = run("systemctl", "show", f"user@{uid}.service", "-p", "InvocationID", "--value",
+                check=False)
+    return value.stdout.strip() if re.fullmatch(r"[0-9a-f]{32}", value.stdout.strip()) else ""
+
+
+def wants_link(account_home):
+    return account_home / ".config/systemd/user/default.target.wants" / UNIT
+
+
+def packaged_want(link):
+    return link.is_symlink() and link.is_file() and link.resolve() in (
+        Path("/usr/lib/systemd/user") / UNIT, Path("/usr/local/lib/systemd/user") / UNIT,
+        Path("/etc/systemd/user") / UNIT)
+
+
+def kms_files(account_home):
+    active = account_home / ".config/systemd/user/polaris.service.d/20-polaris-kms.conf"
+    return active, active.with_suffix(".conf.disabled-until-relogin")
+
+
+def helper_drop_in(path):
+    if path.is_symlink() or not path.is_file():
+        return False
+    # Both the active and parked package files contain the same service override.
+    lines = [line.strip() for line in path.read_text().splitlines()
+             if line.strip() and not line.lstrip().startswith(("#", ";"))]
+    return lines == ["[Service]", "ExecStart=", f"ExecStart={KMS}"]
+
+
+def lingering():
+    result = run("loginctl", "show-user", str(uid), "-p", "Linger", "--value", check=False)
+    return result.returncode == 0 and result.stdout.strip() == "yes"
+
+
+def check_mutable_boot(deployment):
+    release = os.uname().release
+    if not Path(f"/usr/lib/modules/{release}").is_dir():
+        raise RuntimeError(f"The running kernel {release} still has no installed modules. "
+                           "Setup will retry after you boot the installed kernel and sign in.")
+    nvidia = Path("/sys/module/nvidia/version")
+    if not nvidia.is_file():
+        return
+    query = (["pacman", "-Q", "nvidia-utils"] if deployment == "pacman" else
+             ["rpm", "-q", "--qf", "%{VERSION}-%{RELEASE}", "nvidia-utils"])
+    libraries = run(*query, check=False)
+    if libraries.returncode == 0:
+        fields = libraries.stdout.split()
+        if not fields:
+            raise RuntimeError("Could not identify the installed NVIDIA driver libraries.")
+        version = fields[-1].split(":")[-1].rsplit("-", 1)[0]
+        if version != nvidia.read_text().strip():
+            raise RuntimeError("The loaded NVIDIA driver and installed libraries still differ. "
+                               "Setup will retry after the matching driver boots and you sign in.")
+
+
+def apply_options(deployment, plan, mutable):
+    account_home = Path(pwd.getpwuid(uid).pw_dir)
+    active, parked = kms_files(account_home)
+    link = wants_link(account_home)
+    if plan["kms"] and not mutable:
+        # Polaris 1.5.0 can put the layered polaris-kms group into /etc/group and
+        # block future image transactions. Probe the exact booted package without sudo.
+        help_text = run(POLARIS, "--setup-host", "--help").stdout
+        if "on rpm-ostree hosts through systemd's userdb" not in " ".join(help_text.split()):
+            raise RuntimeError("This Polaris package cannot safely enroll this account in DRM/KMS "
+                               "on an rpm-ostree host. It needs a package with systemd userdb "
+                               "support. DRM/KMS setup was skipped.")
+    if plan["kms"]:
+        for path in (active, parked):
+            if os.path.lexists(path) and not helper_drop_in(path):
+                raise RuntimeError(f"A different service override already exists at {path}.")
+    if plan["headless"] and os.path.lexists(link) and not packaged_want(link):
+        raise RuntimeError(f"A different boot-start entry already exists at {link}.")
+    # Arm before sudo: a cancelled password, partial command or lost terminal can be
+    # recovered by this account, even after the downloaded installer disappears.
+    queue_for_login(deployment, plan)
+    flags = []
+    if plan["kms"]:
+        flags.append("--enable-kms")
+    if plan["headless"]:
+        flags.append("--enable-headless-boot")
+    print(f"Applying host options for {plan['account']}.", flush=True)
+    details = admin_setup(*flags)
+    append_log(details)
+    for line in details.splitlines():
+        if re.search(r"\]: (Warning|Error|Fatal): ", line):
+            print(line)
+    if plan["headless"]:
+        if not packaged_want(link) or not lingering():
+            raise RuntimeError("Could not verify lingering and the Polaris boot-start link for this account.")
+        print(f"Polaris is set to start before sign-in for {plan['account']}.")
+    if plan["kms"] and not (helper_drop_in(parked) ^ helper_drop_in(active)):
+        raise RuntimeError("The package did not leave a verifiable active or pending DRM/KMS service override.")
+    return details
+
+
+def activate_options(deployment, plan, mutable, details):
+    global restart_pending
+    account_home = Path(pwd.getpwuid(uid).pw_dir)
+    active, parked = kms_files(account_home)
+    pending = plan["kms"] and helper_drop_in(parked)
+    if pending:
+        plan["wait_manager"] = manager_invocation()
+        queue_for_login(deployment, plan)
+        if plan["headless"] or lingering():
+            restart_pending = True
+            print("DRM/KMS is waiting for a new login group. Restart when ready, then sign in.")
+        else:
+            print("DRM/KMS is waiting for a new login group. Sign out of all sessions, then sign back in.")
+        print("Polaris will finish the change automatically.")
+        if mutable and not plan["headless"]:
+            return
+    if not mutable:
+        # The image installer has always enabled desktop startup. Mutable hosts opt
+        # into boot startup separately, and never acquire this desktop enable link here.
+        run("systemctl", "--user", "enable", UNIT)
+    props = service_state()
+    state = props["ActiveState"]
+    use_helper = plan["kms"] and not pending
+    if use_helper and not props.get("ExecStart", "").startswith(f"{{ path={KMS} ;"):
+        raise RuntimeError(f"The user manager did not load {active}. Check other Polaris service overrides.")
+    if state == "active" and use_helper and not current_helper(props):
+        # The privileged packaged probe can identify a capability-bearing or replaced
+        # executable. The reloaded ExecStart by itself also describes OLD running hosts.
+        if f"The polaris user service already runs {KMS} (" not in details:
+            if not confirm_restart():
+                print("The current Polaris session will keep running. Restart the PC when ready "
+                      "and sign in to finish switching to the DRM/KMS helper.")
+                plan["wait_boot"] = BOOT_ID.read_text().strip()
+                queue_for_login(deployment, plan)
+                return
+            run("systemctl", "--user", "restart", UNIT)
+    elif state in ("inactive", "failed"):
+        if run("ss", "-H", "-ltn", f"sport = :{console_port()}").stdout.strip():
+            print("The console port is already in use. Polaris will retry at the next desktop "
+                  "login so the current session can continue.")
+            return
+        run("systemctl", "--user", "start", UNIT)
+    elif state != "active":
+        print(f"The Polaris service is {state}. Setup will retry at the next desktop login.")
+        return
+    after = service_state()
+    if (after["ActiveState"] != "active" or not after.get("MainPID", "").isdigit()
+            or int(after["MainPID"]) == 0
+            or (use_helper and not after.get("ExecStart", "").startswith(f"{{ path={KMS} ;"))):
+        raise RuntimeError("Could not confirm that the selected Polaris service started.")
+    if use_helper:
+        print("The Polaris service is running with the DRM/KMS helper.")
+    if not mutable:
+        start_desktop(deployment, plan, keep_job=pending)
+    elif not pending:
+        clear_login_job(deployment, plan)
+
+
+def finish(deployment, plan):
+    mutable = deployment in ("dnf", "pacman")
+    if mode == "login" and deployment != "desktop" and not mutable:
+        deployments = json.loads(run("rpm-ostree", "status", "--json").stdout)["deployments"]
+        allowed = [deployment]
+        if plan.get("next_deployment"):
+            allowed.append(plan["next_deployment"])
+        if not any(row.get("booted") and row.get("checksum") in allowed for row in deployments):
+            if any(row.get("staged") and row.get("checksum") in allowed for row in deployments):
+                print("The Polaris deployment is still waiting for a restart.")
+            else:
+                clear_login_job(deployment, plan)
+                print("The selected Polaris deployment was replaced. Setup was cancelled.")
+            return
+    if plan:
+        if plan.get("uid") != uid or plan.get("account") != pwd.getpwuid(uid).pw_name or uid == 0:
+            raise RuntimeError("These host options belong to a different account.")
+        if not all(type(plan.get(key)) is bool for key in ("kms", "headless")) or not (plan["kms"] or plan["headless"]):
+            raise ValueError("Invalid saved host options.")
+        if plan.get("wait_boot") == BOOT_ID.read_text().strip():
+            print("Polaris setup is waiting for a restart. It will resume when you sign back in.")
+            return
+        if plan.get("wait_manager") and plan["wait_manager"] == manager_invocation():
+            print("The account still has the same service manager. Restart when ready, "
+                  "then sign in to finish DRM/KMS setup.")
+            return
+        if mutable and mode == "login":
+            check_mutable_boot(deployment)
+    packages = ["polaris", "polaris-kms"] if plan.get("kms") else ["polaris"]
+    query = ["pacman", "-Q"] if deployment == "pacman" else ["rpm", "-q", "--quiet"]
+    if run(*query, *packages, check=False).returncode:
+        if mode == "login" and not plan:
+            clear_login_job(deployment, plan)
+        raise RuntimeError(f"The selected Polaris package is unavailable on this boot ({', '.join(packages)}).")
+    if plan:
+        details = apply_options(deployment, plan, mutable)
+    else:
+        details = setup_input()
+        append_log(details)
+        for line in details.splitlines():
+            if line.startswith("Start Polaris directly with `polaris`"):
+                continue
+            if log_path and re.match(r"^\[\d{4}-\d\d-\d\d [\d:.]+\]: Info: ", line):
+                continue
+            print(line)
+        print("Host input setup complete.")
+    if uid == 0:
+        print("System setup finished. Sign in as the desktop user to start Polaris.")
+        return
+    reload = run("systemctl", "--user", "daemon-reload", check=False)
+    if reload.returncode:
+        if any(reason in reload.stdout.lower() for reason in ("connect to", "no medium", "not been booted")):
+            queue_for_login("desktop" if not plan and mode == "now" else deployment, plan)
+            print("Polaris will finish setup at your next desktop login.")
+            return
+        raise RuntimeError(reload.stdout.strip() or "The desktop service manager is unavailable.")
+    if plan:
+        activate_options(deployment, plan, mutable, details)
+    else:
+        start_desktop(deployment, plan)
+
+
+def main():
+    global target, log_path
+    if mode in ("options-now", "options-after-reboot") and not target and manager in ("dnf", "pacman"):
+        target = manager
+    if mode not in ("now", "after-reboot", "login", "options-now", "options-after-reboot") or (
+        target not in ("dnf", "pacman", "desktop") and
+        not (mode == "now" and not target) and not re.fullmatch(r"[a-f0-9]{64}", target)
+    ) or (mode != "login" and mode.startswith("options-") != (target in ("dnf", "pacman"))):
         raise ValueError("Unexpected host setup destination.")
-    if os.geteuid() == 0:
+    if kms not in ("0", "1") or headless not in ("0", "1"):
+        raise ValueError("Invalid host options.")
+    if uid == 0:
+        if mode == "login" or (kms, headless) != ("0", "0"):
+            raise RuntimeError("Run host options as the desktop account that will stream.")
         if mode == "after-reboot":
             print("Host package staged. Run the installer as the desktop user to set up that account.")
-            sys.exit(0)
-        start_desktop()
+            return
+        finish(target or "desktop", {})
     else:
         user_state.mkdir(mode=0o700, parents=True, exist_ok=True)
         with (user_state / "finish.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            if mode == "after-reboot":
-                queue_for_login(target)
+            plan = {}
+            if mode == "login":
+                saved_target, plan = queued_job()
+                if saved_target != target:
+                    return
+                if plan:
+                    log_path = str(user_state / "finish.log")
+            elif (kms, headless) != ("0", "0"):
+                plan = dict(uid=uid, account=pwd.getpwuid(uid).pw_name, kms=kms == "1", headless=headless == "1")
+                if mode == "now" and re.fullmatch(r"[0-9a-f]{64}", next_deployment):
+                    plan["next_deployment"] = next_deployment
+            if mode in ("after-reboot", "options-after-reboot"):
+                if mode == "options-after-reboot":
+                    plan["wait_boot"] = BOOT_ID.read_text().strip()
+                queue_for_login(target, plan)
+                print("Restart when you are ready. Polaris will finish setup when you sign back in.")
             else:
-                start_desktop()
+                finish(target or "desktop", plan)
+
+
+try:
+    main()
+    if restart_pending and mode in ("now", "options-now"):
+        sys.exit(75)  # The shell offers its normal Later / Restart choice.
 except (OSError, ValueError, RuntimeError, KeyError) as error:
+    append_log(f"Polaris setup could not finish. {error}\n")
     sys.exit(f"Polaris setup could not finish. {error}")
 POLARIS_FINISH
-  if [ "$1" = after-reboot ]; then installer_restart_pending=1; fi
+  case "$1" in after-reboot|options-after-reboot) installer_restart_pending=1 ;; esac
   # A combined install reports the verified host immediately and saves its
   # one glint for the verified player at the end.
   host_star="$ready_star"
   if has_client; then host_star=''; fi
+  finish_status=0
   if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
     desktop_uid="$(id -u -- "$SUDO_USER")" || die 'Could not find the desktop user.'
+    [ "$desktop_uid" != 0 ] || die 'Host options need a non-root desktop account.'
     # A user-owned copy can also become the next-login helper.
     sudo -H -u "$SUDO_USER" env XDG_RUNTIME_DIR="/run/user/$desktop_uid" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$desktop_uid/bus" sh -c '
       set -eu
@@ -1816,10 +2101,11 @@ POLARIS_FINISH
       trap '\''rm -f -- "$program"'\'' EXIT
       cat > "$program"
       python3 -I "$program" "$@"
-    ' sh "$1" "${2:-}" "$guided" "" "$host_star" "$ready_check" < "$finish_program"
+    ' sh "$1" "${2:-}" "$guided" "" "$host_star" "$ready_check" "${enable_kms:-0}" "${enable_headless:-0}" "$manager" "${pending_checksum:--}" < "$finish_program" || finish_status=$?
   else
-    python3 -I "$finish_program" "$1" "${2:-}" "$guided" "$log_file" "$host_star" "$ready_check"
+    python3 -I "$finish_program" "$1" "${2:-}" "$guided" "$log_file" "$host_star" "$ready_check" "${enable_kms:-0}" "${enable_headless:-0}" "$manager" "${pending_checksum:--}" || finish_status=$?
   fi
+  case "$finish_status" in 75) installer_restart_pending=1 ;; *) return "$finish_status" ;; esac
 }
 
 # A user unit and a Flatpak process are observations about different things.
