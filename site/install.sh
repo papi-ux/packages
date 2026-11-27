@@ -181,7 +181,7 @@ open_log() {
   log_line "Polaris installer log, $(date -u '+%Y-%m-%d %H:%M:%S UTC' 2>/dev/null || :)"
   log_line "Operation: $operation; role: $role; Nova branch (when selected): $channel"
   log_line "Host: ${PRETTY_NAME:-$distro}${VERSION_ID:+ (VERSION_ID $VERSION_ID)}"
-  log_line "Run as: $(id -un 2>/dev/null || id -u)${SUDO:+, through sudo}$([ "$run_setup" -eq 1 ] || printf ', with --no-setup')"
+  log_line "Run as: $(id -un 2>/dev/null || id -u)$([ "$run_setup" -eq 1 ] || printf ', with --no-setup')"
   printf '%sLog: %s%s\n' "$c_dim" "$log_file" "$c_off"
 }
 show_log_path() {
@@ -1964,7 +1964,7 @@ interactive_review() {
       printf '%s\n' "$plan"
       say 'Resolve the issue above or choose another role.'
     fi
-    options='d = Details, b = back, q = quit'
+    options='d = Details and options, b = back, q = quit'
     if [ "$valid" -eq 1 ]; then options="a = Apply, $options"; fi
     while :; do
       answer "Review [$options]:"
