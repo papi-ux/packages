@@ -457,6 +457,11 @@ printf '%d %d\\n' "$?" "$installer_restart_pending"
             with self.subTest(keys=keys):
                 view = self.restart_terminal(keys)
                 self.assertIn("disconnects any active stream", view)
+                before_choice = view.split("> Keep streaming", 1)[0]
+                self.assertIn(
+                    "Choose Keep streaming to finish setup after your next PC restart and sign-in.",
+                    before_choice,
+                )
                 self.assertIn(f"restart={expected} restored=True", view)
                 self.assertEqual(self.job.exists(), not expected)
         self.restart_noop = True

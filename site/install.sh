@@ -1865,6 +1865,7 @@ def confirm_restart():
             try:
                 tty.setcbreak(fd, termios.TCSANOW)
                 terminal.write(b"Restarting Polaris to use the DRM/KMS helper disconnects any active stream.\n"
+                               b"Choose Keep streaming to finish setup after your next PC restart and sign-in.\n"
                                b"Up/Down to select, Enter to confirm (y/N).\n> Keep streaming    Restart Polaris\n")
                 while True:
                     key = terminal.read(1)
