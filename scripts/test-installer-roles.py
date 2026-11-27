@@ -45,7 +45,7 @@ class RoleInstaller(unittest.TestCase):
         for path in self.sentinels:
             path.parent.mkdir(parents=True)
             path.write_text("fixture player data\n")
-        for cmd in ("sh", "awk", "chmod", "cut", "date", "grep", "head", "mkdir", "mktemp",
+        for cmd in ("sh", "awk", "chmod", "cut", "date", "dd", "grep", "head", "mkdir", "mktemp",
                     "rm", "sed", "sha256sum", "sleep", "stty", "tail", "tr", "wc"):
             (self.bin / cmd).symlink_to(shutil.which(cmd))
         (self.bin / "python3").symlink_to(sys.executable)
@@ -178,6 +178,46 @@ class RoleInstaller(unittest.TestCase):
         self.assertIn("Nothing was changed.", view)
         self.assertIn("sudo dnf install -y polaris", view)
         self.assertIn(APP + "stable", view)
+        self.no_changes()
+
+    def test_arrow_only_host_options_review_and_cancel(self):
+        down = "\x1b[B"
+        up = "\x1b[A"
+        opts = "Host options [Enter ="
+        self.env.update(TERM="xterm-256color", LC_ALL="C.UTF-8")
+        view = self.terminal([
+            (CHOOSER, "\n"), (REVIEW, "\n"),
+            (opts, "\n"), (opts, down + " "), (opts, down + "\n"),
+            (REVIEW, down * 2 + "\n"), (REVIEW, up + "\n"),
+        ], args=["--reduced-motion"], size=(80, 24))
+        self.assertIn("[x] Capture the host display (KMS)", view)
+        self.assertIn("[x] Start Polaris before sign-in", view)
+        self.assertIn("Enter = Apply.", view)
+        self.assertIn("Enable KMS capture. Install the signed helper", view)
+        self.assertIn("Start Polaris before sign-in. Keep account services", view)
+        self.assertIn("Nothing was changed.", view)
+        self.no_changes()
+
+    def test_host_options_discard_and_switch_to_player(self):
+        opts = "Host options [Enter ="
+        view = self.terminal([
+            (CHOOSER, "3\n"), (REVIEW, "o\n"), (opts, "2\n"), (opts, "b\n"),
+            (REVIEW, "o\n"), (opts, "1\n"), (opts, "3\n"),
+            (REVIEW, "b\n"), (CHOOSER, "2\n"), (REVIEW, "a\n"),
+        ], args=["--plain"])
+        self.assertIn("[x] Start Polaris before sign-in", view)
+        self.assertIn("[x] Capture the host display (KMS)", view)
+        self.assertNotIn("Start Polaris before sign-in. Keep account services", view)
+        self.assertIn("Nova installation verified", view)
+        self.assertEqual([], self.records("privilege"))
+
+    def test_explicit_host_options_reject_incompatible_invocations(self):
+        for flag in ("--enable-kms", "--enable-headless-boot"):
+            for args in (("--role", "client"), ("--uninstall",), ("--no-setup",)):
+                with self.subTest(flag=flag, args=args):
+                    self.assertIn("Host options require", self.run_cli("--yes", flag, *args, status=1))
+        self.change(uid=0)
+        self.assertIn("desktop user", self.run_cli("--yes", "--enable-kms", status=1))
         self.no_changes()
 
     def mascot_frame(self, args=(), size=(80, 24), prompt="Choose a role [1/2/3, Enter = host, q = quit]: ",

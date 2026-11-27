@@ -100,8 +100,8 @@ signing rather than trusting the exit code.
 ### Choose what this PC does
 
 Run the installer as your desktop user. At a terminal, including with the
-one-command pipe, it asks what you want to do on this PC. Type a role number
-and press Enter.
+one-command pipe, it asks what you want to do on this PC. Use the arrow keys
+and Enter to choose a role. Number shortcuts also work.
 
 | Role | What Apply changes | What to open afterwards |
 | --- | --- | --- |
@@ -113,7 +113,22 @@ The review repeats your choice and shows what will change, who it affects, and
 when a restart may be needed. Open **Details and options** with `d` for the
 commands, sources, package IDs, access and manual guides. Use `h` to change
 host setup, `c` to change the Nova branch, `b` for roles and `q` to quit.
-Press `a` to apply the reviewed plan.
+Select **Apply** and press Enter, or use `a`.
+
+On **Stream games from this PC** or **Do both**, select **Host options**.
+Toggle either choice with Enter or Space, then choose **Done** to review it.
+An unchecked choice preserves the existing setting.
+
+| Host option | What Apply does |
+| --- | --- |
+| Capture the host display (KMS) | Installs the matching signed `polaris-kms` helper and asks the packaged setup tool to grant this account direct display capture. If the new group needs another login, the installer carries the choice forward. |
+| Start Polaris before sign-in | Enables the Polaris user service at boot and enables lingering for this account. Its service manager can keep running after sign-out. |
+
+Enter the administrator password when requested. If the installer asks for a
+new login or restart, sign in to the same account to finish. On rpm-ostree,
+KMS account setup requires a Polaris build with support for image-managed groups.
+Automation can explicitly request these options with `--enable-kms` and
+`--enable-headless-boot`. Both require host setup.
 
 The role picker shows the Polaris mascot raising a hand. The figure is still
 and the picker accepts input immediately. Narrow terminals (under 40 columns),

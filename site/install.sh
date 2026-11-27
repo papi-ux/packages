@@ -23,6 +23,8 @@ NOVA_RUNTIME='runtime/org.kde.Platform/x86_64/6.10'
 FLATHUB_REPO='https://dl.flathub.org/repo/flathub.flatpakrepo'
 dry_run=0
 run_setup=1
+enable_kms=0
+enable_headless=0
 role=host
 selected_role=0
 channel=stable
@@ -65,6 +67,8 @@ while [ "$#" -gt 0 ]; do
     --reduced-motion) motion=0 ;;
     --dry-run) dry_run=1 ;;
     --no-setup) run_setup=0 ;;
+    --enable-kms) enable_kms=1 ;;
+    --enable-headless-boot) enable_headless=1 ;;
     -h|--help)
       say 'curl -fsSL https://repo.papi-ux.com/install.sh | sh'
       say 'Add options with sh -s -- --role host|client|both'
@@ -74,11 +78,20 @@ while [ "$#" -gt 0 ]; do
       say '  --plain, --reduced-motion  use static terminal output'
       say '  --dry-run   print every command instead of running it'
       say '  --no-setup  skip polaris --setup-host'
+      say '  --enable-kms             install the KMS helper and grant this account display capture'
+      say '  --enable-headless-boot   start Polaris at boot, before this account signs in'
       exit 0 ;;
     *) printf 'polaris install: unknown option %s\n' "$1" >&2; exit 2 ;;
   esac
   shift
 done
+
+host_options_selected() { [ "$enable_kms" -eq 1 ] || [ "$enable_headless" -eq 1 ]; }
+if host_options_selected; then
+  [ "$role" != client ] && [ "$operation" = install ] ||
+    die 'Host options require a host or combined installation.'
+  [ "$run_setup" -eq 1 ] || die 'Host options require host setup. Remove --no-setup to use them.'
+fi
 
 # Colour, symbols and the live status line need a terminal. Anything else, and
 # NO_COLOR or TERM=dumb, gets the same lines as plain words, so they read the
@@ -180,6 +193,9 @@ open_log() {
   log_file="$made"
   log_line "Polaris installer log, $(date -u '+%Y-%m-%d %H:%M:%S UTC' 2>/dev/null || :)"
   log_line "Operation: $operation; role: $role; Nova branch (when selected): $channel"
+  if has_host && host_options_selected; then
+    log_line "Host options requested: KMS capture=$enable_kms, start before sign-in=$enable_headless"
+  fi
   log_line "Host: ${PRETTY_NAME:-$distro}${VERSION_ID:+ (VERSION_ID $VERSION_ID)}"
   log_line "Run as: $(id -un 2>/dev/null || id -u)$([ "$run_setup" -eq 1 ] || printf ', with --no-setup')"
   printf '%sLog: %s%s\n' "$c_dim" "$log_file" "$c_off"
@@ -405,11 +421,16 @@ nova_tmp=''
 phase=''
 host_result=''
 installer_restart_pending=0
+choice_tty=''
+restore_choice_tty() {
+  if [ -n "$choice_tty" ]; then stty "$choice_tty" <&5; choice_tty=''; fi
+}
 remove_key_dir() {
   [ -z "$key_dir" ] || rm -rf -- "$key_dir"
 }
 on_exit() {
   exit_status=$?
+  restore_choice_tty || :
   remove_key_dir || :
   [ -z "$nova_tmp" ] || rm -rf -- "$nova_tmp"
   if [ "$exit_status" -ne 0 ] && [ "$phase" = client ] && [ "$dry_run" -eq 0 ]; then
@@ -1009,7 +1030,13 @@ install_host() {
     fi
   fi
 
-  if [ "$run_setup" -eq 1 ] && [ "$reboot_first" -eq 0 ]; then
+  if host_options_selected; then
+    if [ "$reboot_first" -eq 1 ]; then
+      finish_ostree_host options-after-reboot || return "$?"
+    else
+      finish_ostree_host options-now || return "$?"
+    fi
+  elif [ "$run_setup" -eq 1 ] && [ "$reboot_first" -eq 0 ]; then
     # Not fatal. The package is installed either way, and setup-host can be
     # re-run; failing here would make a working install look like a failed one.
     if setup_host_run; then
@@ -1078,7 +1105,9 @@ install_host() {
         say ''
       fi
     fi
-    if [ "$reboot_first" -eq 1 ]; then
+    if [ "$reboot_first" -eq 1 ] && host_options_selected; then
+      say 'After the restart, sign in to this account to finish the selected host options.'
+    elif [ "$reboot_first" -eq 1 ]; then
       say 'Reboot first. After the reboot, set up the host, start Polaris and open the console:'
       labelled 'Set up' 8 "$setup_command"
     elif [ "$run_setup" -eq 0 ]; then
@@ -1095,24 +1124,19 @@ install_host() {
   say ''
   say 'Upgrades now come with the rest of the system.'
   say 'Optional:'
-  labelled 'Background host' 15 'systemctl --user enable --now polaris'
-  if matches fedora; then
-    labelled 'DRM/KMS capture' 15 'sudo dnf install polaris-kms'
-  else
-    labelled 'DRM/KMS capture' 15 'sudo pacman -S polaris-kms'
+  [ "$enable_headless" -eq 1 ] || labelled 'Background host' 15 'systemctl --user enable --now polaris'
+  if [ "$guided" -eq 0 ] && [ "$enable_kms" -eq 0 ]; then
+    if matches fedora; then
+      labelled 'DRM/KMS capture' 15 'sudo dnf install polaris-kms'
+    else
+      labelled 'DRM/KMS capture' 15 'sudo pacman -S polaris-kms'
+    fi
+    labelled '' 15 'sudo -H polaris --setup-host --enable-kms'
+    labelled '' 15 'Run it again after you next log in, and do what it prints.' "$c_dim"
   fi
-  labelled '' 15 'sudo -H polaris --setup-host --enable-kms'
-  # Only members of the polaris-kms group can run the helper. --enable-kms adds the
-  # user to it, and a session keeps the groups it logged in with. 1.4.13 points the
-  # service at the helper on that first run, and later releases wait for a run
-  # from a session that has the group, so running it again after the login is
-  # right on both. Each run says what comes next.
-  labelled '' 15 'Run it again after you next log in, and do what it prints.' "$c_dim"
-  log_line 'The first time, --enable-kms adds you to the polaris-kms group, and a session'
-  log_line 'picks up its groups at login. Log out and back in, or reboot where lingering'
-  log_line 'is on (headless boot turns it on), then run it again and do what it prints.'
-  [ "$headless_hint" -eq 0 ] ||
+  if [ "$guided" -eq 0 ] && [ "$enable_headless" -eq 0 ] && [ "$headless_hint" -eq 1 ]; then
     labelled 'Headless boot' 15 'sudo -H polaris --setup-host --enable-headless-boot'
+  fi
   [ -z "$seat_command" ] ||
     labelled 'Seat isolation' 15 "$seat_command, then log out and back in"
   host_result="installed $installed_after"
@@ -1245,6 +1269,24 @@ verified_ready() {
 
 has_host() { [ "$role" = host ] || [ "$role" = both ]; }
 has_client() { [ "$role" = client ] || [ "$role" = both ]; }
+
+host_options_reason=''
+if [ -z "$SUDO" ]; then
+  case "${SUDO_USER:-}" in ''|root) host_options_reason='Run as the desktop user to choose options for that account.' ;; esac
+fi
+if [ -z "$host_options_reason" ] && ! command -v python3 >/dev/null 2>&1; then
+  host_options_reason='Python 3 is needed to finish these options at sign-in.'
+fi
+if host_options_selected && [ -n "$host_options_reason" ]; then die "$host_options_reason"; fi
+
+host_options_summary() {
+  if [ "$enable_kms" -eq 1 ]; then
+    say '  Enable KMS capture. Install the signed helper and grant this account display access.'
+  fi
+  if [ "$enable_headless" -eq 1 ]; then
+    say '  Start Polaris before sign-in. Keep account services running after sign-out.'
+  fi
+}
 
 # The user installation can be empty. Avoid initializing its repo just to draw
 # the review. Every mutating command selects --user explicitly.
@@ -1799,6 +1841,7 @@ plan_summary() {
         else say "Host setup: leave $setup_command for later."; fi
         say 'Manage this host - start Polaris, then open https://localhost:47990/'
       fi
+      host_options_summary
     fi
   fi
   if has_client; then
@@ -1848,6 +1891,9 @@ short_review() {
         if [ "$run_setup" -eq 1 ]; then say '  Set up host input when the running kernel is ready.'
         else say '  Package only. Leave host setup for later.'; fi
       fi
+      if host_options_selected; then host_options_summary
+      elif [ -z "$host_options_reason" ]; then say '  Host options: KMS capture and startup before sign-in are optional.'
+      else say "  Host options: $host_options_reason"; fi
     fi
   fi
   if has_client; then
@@ -1886,9 +1932,118 @@ cancel() {
   say 'Nothing was changed.'
   exit 0
 }
+# Read one byte from the controlling terminal. The suffix preserves Enter in
+# command substitution so an actual end of input can still cancel the menu.
+menu_key() {
+  packet="$(dd bs=1 count=1 <&5 2>/dev/null && printf .)" || return 1
+  key=${packet%.}
+  [ -n "$key" ]
+}
+
+# The arguments after the initial selection are key|label pairs in tab order.
+# Keep letter/number shortcuts line-based so pasted input stays with its menu.
 answer() {
-  printf '%s ' "$1"
-  IFS= read -r choice <&5 || cancel
+  prompt=$1
+  initial=$2
+  shift 2
+  choice_tty="$(stty -g <&5 2>/dev/null)" || choice_tty=''
+  if [ -z "$choice_tty" ] || ! command -v dd >/dev/null 2>&1 ||
+      ! stty -icanon -echo min 1 time 0 <&5 2>/dev/null; then
+    restore_choice_tty
+    printf '%s ' "$prompt"
+    IFS= read -r choice <&5 || return 1
+    choice=${choice:-$initial}
+    return 0
+  fi
+  printf '%s ' "$prompt"
+  cursor=1
+  position=0
+  for item do
+    position=$((position + 1))
+    if [ "${item%%|*}" = "$initial" ]; then cursor=$position; fi
+  done
+  active="$initial"
+  typed=''
+  menu_eof="$(printf '\004')" menu_erase="$(printf '\177')" menu_bs="$(printf '\010')" menu_tab="$(printf '\t')"
+  selection_drawn=0
+  lf='
+'
+  while menu_key; do
+    case "$key" in
+      "$lf"|"$cr") choice=${typed:-$active}; break ;;
+      ' ') if [ -z "$typed" ] && { [ "$active" = k ] || [ "$active" = s ]; }; then
+          choice=$active; break
+        fi
+        continue ;;
+      "$menu_eof") restore_choice_tty; printf '\n'; return 1 ;;
+      "$menu_erase"|"$menu_bs")
+        if [ -n "$typed" ]; then typed=${typed%?}; printf '\b \b'; fi
+        continue ;;
+      "$esc")
+        # A lone Escape must not block waiting for a terminal escape sequence.
+        stty min 0 time 1 <&5
+        direction=''
+        if menu_key; then
+          case "$key" in '['|O) if menu_key; then direction=$key; fi ;; esac
+        fi
+        stty min 1 time 0 <&5
+        case "$direction" in A) cursor=$((cursor - 1)) ;; B) cursor=$((cursor + 1)) ;; *) continue ;; esac ;;
+      "$menu_tab") cursor=$((cursor + 1)) ;;
+      [a-zA-Z0-9]) typed="$typed$key"; printf '%s' "$key"; continue ;;
+      *) continue ;;
+    esac
+    if [ "$cursor" -lt 1 ]; then cursor=$#; elif [ "$cursor" -gt "$#" ]; then cursor=1; fi
+    position=0
+    for item do
+      position=$((position + 1))
+      if [ "$cursor" -eq "$position" ]; then
+        active=${item%%|*}
+        typed=''
+        if [ "$selection_drawn" -eq 1 ] && [ "$live" -eq 1 ]; then printf '\r%s[K' "$esc"
+        else printf '\n'; fi
+        printf '  > %s ' "${item#*|}"
+        selection_drawn=1
+        break
+      fi
+    done
+  done
+  restore_choice_tty
+  printf '\n'
+  [ -n "${key:-}" ]
+}
+
+host_options() {
+  kms_choice=$enable_kms
+  boot_choice=$enable_headless
+  focus=k
+  while :; do
+    say ''
+    say 'Host options'
+    say 'Choose what to enable for this account. Unchecked items keep their current settings.'
+    kms_mark=' '; boot_mark=' '
+    [ "$kms_choice" -eq 0 ] || kms_mark=x
+    [ "$boot_choice" -eq 0 ] || boot_mark=x
+    say "  1  [$kms_mark] Capture the host display (KMS)"
+    say '         Install a signed helper and grant this account direct display capture.'
+    say "  2  [$boot_mark] Start Polaris before sign-in"
+    say '         Start at boot and keep account services running after sign-out.'
+    say '  3      Done'
+    [ "$run_setup" -eq 1 ] || say 'Selecting either option also includes host input setup.'
+    if [ "$manager" = rpm-ostree ]; then say 'KMS needs a Polaris build that supports account setup on this system.'; fi
+    say 'Up/Down to choose. Enter or Space toggles an option. Done returns to review.'
+    case "$focus" in k) focus_label='KMS capture' ;; s) focus_label='startup before sign-in' ;; d) focus_label=Done ;; esac
+    answer "Host options [Enter = $focus_label, 1/2/3, b = back, q = quit]:" "$focus" \
+      'k|KMS capture' 's|Startup before sign-in' 'd|Done' 'b|Back without edits' 'q|Quit' || cancel
+    case "$choice" in
+      1|k|K) kms_choice=$((1 - kms_choice)); focus=k ;;
+      2|s|S) boot_choice=$((1 - boot_choice)); focus=s ;;
+      3|d|D|done) enable_kms=$kms_choice; enable_headless=$boot_choice
+        if host_options_selected; then run_setup=1; fi
+        review_focus=a; return ;;
+      b|B|back) return ;;
+      q|Q|quit) cancel ;;
+    esac
+  done
 }
 
 role_option() {
@@ -1935,24 +2090,30 @@ choose_role() {
     [ -z "$nova_reason" ] || note "$nova_reason"
     why="${host_reason}${nova_reason}"
     role_option 3 "$both_action" 'Polaris + Nova' "$why"
+    say 'Up/Down to select.'
     role_prompt="Choose a role [1/2/3, Enter = $role, q = quit]:"
     if [ "$role_columns" -le "${#role_prompt}" ]; then
       say "Enter = $role, q = quit"
       role_prompt='Choose a role [1/2/3]:'
     fi
-    answer "$role_prompt"
+    case "$role" in host) initial_role=1 ;; client) initial_role=2 ;; both) initial_role=3 ;; esac
+    answer "$role_prompt" "$initial_role" "1|$host_action" "2|$play_action" "3|$both_action" 'q|Quit' || cancel
     case "$choice" in
       1|host) role=host ;; 2|client) role=client ;; 3|both) role=both ;;
       q|Q|quit) cancel ;; '') ;; *) continue ;;
     esac
     why="$(role_reason)"
-    [ -n "$why" ] || return 0
+    if [ -z "$why" ]; then
+      if ! has_host; then enable_kms=0; enable_headless=0; fi
+      return 0
+    fi
     say "$why"
   done
 }
 
 reviewed_ostree_state=''
 interactive_review() {
+  review_focus=''
   if [ "$selected_role" -eq 0 ]; then choose_role; fi
   while :; do
     reviewed_ostree_state=''
@@ -1974,10 +2135,26 @@ interactive_review() {
       printf '%s\n' "$plan"
       say 'Resolve the issue above or choose another role.'
     fi
+    set -- 'd|Details and options' 'b|Back to roles' 'q|Quit'
     options='d = Details and options, b = back, q = quit'
-    if [ "$valid" -eq 1 ]; then options="a = Apply, $options"; fi
+    default_focus=d
+    if [ "$operation" = install ] && has_host && [ -z "$host_options_reason" ]; then
+      if [ "$valid" -eq 1 ]; then
+        set -- 'o|Host options' "$@"
+        options="o = Host options, $options"
+        default_focus=o
+      else
+        set -- "$@" 'o|Host options'
+        options="$options, o = Host options"
+      fi
+    fi
+    if [ "$valid" -eq 1 ]; then set -- 'a|Apply' "$@"; options="a = Apply, $options"
+    else review_focus=''; fi
+    if [ "$review_focus" != a ]; then review_focus=$default_focus; fi
+    case "$review_focus" in o) enter_label='Host options' ;; a) enter_label=Apply ;; *) enter_label=Details ;; esac
+    say "Up/Down to select. Enter = $enter_label."
     while :; do
-      answer "Review [$options]:"
+      answer "Review [$options]:" "$review_focus" "$@" || cancel
       case "$choice" in
         a|A|apply|Apply)
           [ "$valid" -eq 1 ] || continue
@@ -1993,8 +2170,13 @@ interactive_review() {
           printf '%s\n' "$plan"
           if [ "$operation" = install ] && has_host; then say 'h = edit host setup'; fi
           if has_client; then say "c = edit Nova channel (currently $channel)"; fi ;;
-        b|B|back) choose_role; break ;;
-        h|H) if [ "$operation" = install ] && has_host; then run_setup=$((1 - run_setup)); break; fi ;;
+        o|O) if [ "$operation" = install ] && has_host && [ -z "$host_options_reason" ]; then host_options; break; fi ;;
+        b|B|back) review_focus=''; choose_role; break ;;
+        h|H) if [ "$operation" = install ] && has_host; then
+            run_setup=$((1 - run_setup))
+            if [ "$run_setup" -eq 0 ]; then enable_kms=0; enable_headless=0; fi
+            review_focus=''; break
+          fi ;;
         c|C) if has_client; then
             if [ "$channel" = stable ]; then channel=beta; else channel=stable; fi
             break
@@ -2039,8 +2221,11 @@ fi
 run_selection </dev/null
 show_log_path
 if [ "$installer_restart_pending" -eq 1 ] && [ "$guided" -eq 1 ]; then
-  printf 'Restart this PC now to finish Polaris setup? [y/N] '
-  if IFS= read -r restart_choice </dev/tty; then
-    case "$restart_choice" in y|Y|yes|Yes) systemctl reboot ;; esac
+  if ( : </dev/tty ) 2>/dev/null; then
+    exec 5</dev/tty
+    answer 'Restart this PC now to finish Polaris setup? [y/N] Up/Down to choose, Enter = Later.' n \
+      'n|Later' 'y|Restart now' || choice=n
+    exec 5<&-
+    case "$choice" in y|Y|yes|Yes) systemctl reboot ;; esac
   fi
 fi
