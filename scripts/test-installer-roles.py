@@ -12,6 +12,7 @@ import select
 import shlex
 import shutil
 import signal
+import socket
 import struct
 import subprocess
 import sys
@@ -157,7 +158,8 @@ class RoleInstaller(unittest.TestCase):
         view = transcript.decode().replace("\r\n", "\n")
         self.assertFalse(pending, f"missing keyboard prompt: {pending}: {view}")
         self.assertEqual(code, status, view)
-        self.assertTrue(all(row["effectsSoFar"] == effects_before for row in inputs), inputs)
+        review_inputs = [row for row in inputs if not row["prompt"].startswith(("Finish [", "Restart this PC now"))]
+        self.assertTrue(all(row["effectsSoFar"] == effects_before for row in review_inputs), inputs)
         return view
 
     def no_changes(self):
@@ -988,6 +990,174 @@ else:
         self.assertNotIn("a = Apply", view)
         self.assertNotIn("Nova installation verified", view)
         self.no_changes()
+
+    def finish_desktop(self, ready=False, sudo=False):
+        self.env.update(DISPLAY=":115", XDG_RUNTIME_DIR=str(self.case / "runtime"))
+        (self.case / "runtime").mkdir()
+        for cmd in ("ss", "xdg-open", "setsid"):
+            real = shutil.which("setsid") if cmd == "setsid" else None
+            (self.bin / cmd).symlink_to(real or BOUNDARY)
+        if sudo:
+            self.env["SUDO_USER"] = "player"
+            self.change(uid=0)
+        if ready:
+            config = self.case / ("player-config" if sudo else "config") / "polaris/polaris.conf"
+            config.parent.mkdir(parents=True, exist_ok=True)
+            config.write_text("port = 50800\n")
+            self.change(console_port=50801)
+
+    def test_finish_opens_each_selected_nova_branch(self):
+        self.finish_desktop()
+        for branch in ("stable", "beta"):
+            with self.subTest(branch=branch):
+                if branch == "beta":
+                    (self.bin / "systemd-run").symlink_to(BOUNDARY)
+                    runtime = self.case / "runtime/systemd"
+                    runtime.mkdir()
+                    # Bind a relative path to fit the AF_UNIX name limit.
+                    original = Path.cwd()
+                    try:
+                        os.chdir(runtime)
+                        with socket.socket(socket.AF_UNIX) as manager:
+                            manager.bind("private")
+                    finally:
+                        os.chdir(original)
+                view = self.terminal([(REVIEW, "a\n"), ("Finish [", "\n")],
+                                     args=["--role", "client", "--channel", branch])
+                self.assertIn("Nova launch requested", view)
+        self.assertEqual(self.records("launches"), [
+            ["flatpak", "run", "--user", APP + branch, "--standalone"] for branch in ("stable", "beta")])
+        self.assertIn(["systemd-run", "--user", "--scope", "--quiet", "--", *self.records("launches")[1]],
+                      self.records("effects"))
+        self.assertFalse(self.records("privilege"))
+
+    def test_finish_both_consumes_only_the_chosen_action(self):
+        self.finish_desktop(ready=True)
+        view = self.terminal([(REVIEW, "a\n"), ("Finish [", "\x1b[B\n"), ("Finish [", "n\n")],
+                             args=["--role", "both", "--channel", "beta"])
+        self.assertIn("Polaris console ready: https://127.0.0.1:50801/", view)
+        self.assertNotIn("47990", view)
+        self.assertEqual(self.records("launches"), [
+            ["xdg-open", "https://127.0.0.1:50801/"], ["flatpak", "run", "--user", APP + "beta", "--standalone"]])
+        self.assertEqual(view.count("p = Open Polaris"), 1)
+
+    def test_finish_done_and_eof_keep_verified_installation(self):
+        self.finish_desktop()
+        for key, cooked in (("d\n", False), ("\x04", False), ("\x04", True)):
+            if cooked:
+                (self.bin / "dd").unlink()
+            view = self.terminal([(REVIEW, "a\n"), ("Finish [", key)], args=["--role", "client"])
+            self.assertIn("Nova installation verified", view)
+            self.assertNotIn("Nothing was changed.", view)
+            self.assertFalse(self.records("launches"))
+
+    def test_finish_rechecks_targets_and_reports_launch_failure(self):
+        self.finish_desktop(ready=True)
+        self.change(launch_failure=True)
+        view = self.terminal([(REVIEW, "a\n"), ("Finish [", "n\n"),
+                              ("Finish [", "p\n", lambda: self.change(console_reply="<html/>"))],
+                             args=["--role", "both"])
+        self.assertIn("Could not launch Nova", view)
+        self.assertIn("flatpak run --user " + APP + "stable --standalone", view)
+        self.assertIn("Polaris could not be verified again at https://127.0.0.1:50801/", view)
+        self.assertEqual(self.records("launches"), [["flatpak", "run", "--user", APP + "stable", "--standalone"]])
+
+    def test_finish_rechecks_the_verified_nova_commit(self):
+        self.finish_desktop()
+
+        def external_update():
+            refs = self.state["refs"]
+            refs[APP + "beta"][1] = "e" * 64
+            self.change(refs=refs)
+
+        view = self.terminal([(REVIEW, "a\n"), ("Finish [", "n\n", external_update)],
+                             args=["--role", "client", "--channel", "beta"])
+        self.assertIn("Could not confirm the installed Nova commit", view)
+        self.assertFalse(self.records("launches"))
+
+    def test_finish_sudo_host_uses_the_players_console_and_opener(self):
+        self.finish_desktop(ready=True, sudo=True)
+        view = self.terminal([(REVIEW, "a\n"), ("Finish [", "\n")], args=["--role", "host"])
+        self.assertIn("Browser launch requested", view)
+        self.assertEqual(self.records("launches"), [["xdg-open", "https://127.0.0.1:50801/"]])
+        prefix = ["sudo", "-H", "-u", "player", "env", "XDG_RUNTIME_DIR=/run/user/1000",
+                  "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus", "DISPLAY=:115"]
+        self.assertEqual([cmd[len(prefix)] for cmd in self.records("privilege") if cmd[:len(prefix)] == prefix],
+                         ["python3", "python3", "sh"])
+
+    def test_finish_requires_polaris_listener_and_response(self):
+        self.finish_desktop(ready=True)
+        for changes in (dict(listener_group="/some/other.service"), dict(listener_group="/fixture/polaris.service",
+                                                                       console_reply='{"status":false}')):
+            self.change(**changes)
+            view = self.terminal([(REVIEW, "a\n")], args=["--role", "host"])
+            self.assertNotIn("Finish [", view)
+            self.assertNotIn("Polaris console ready", view)
+            self.assertIn("https://localhost:50801/", view)
+        self.assertFalse(self.records("launches"))
+
+    def test_finish_skips_ssh_package_only_and_reboot(self):
+        self.finish_desktop(ready=True)
+        self.env["SSH_TTY"] = "/dev/pts/9"
+        ssh = self.terminal([(REVIEW, "a\n")], args=["--role", "both"])
+        del self.env["SSH_TTY"]
+        package_only = self.terminal([(REVIEW, "a\n")], args=["--role", "host", "--no-setup"])
+        self.change(kernel_missing=True)
+        reboot = self.terminal([(REVIEW, "a\n")], args=["--role", "both"])
+        self.assertIn("Reboot first", reboot)
+        for view in (ssh, package_only, reboot, self.run_cli("--role", "client", "--yes"),
+                     self.run_cli("--role", "client", "--dry-run")):
+            self.assertNotIn("Finish [", view)
+        self.assertFalse(self.records("launches"))
+
+    def test_finish_keeps_one_bazzite_opener_and_offers_a_failed_open_again(self):
+        self.finish_desktop(ready=True)
+        self.change(ostree=True, packages={"polaris": "1.5-1", "unrelated": "7"})
+        (self.bin / "systemd-run").symlink_to(BOUNDARY)
+        # Run the actual desktop helper with its installed executable and uid
+        # mapped into the fixture. The user manager and both openers are recorded.
+        python = self.bin / "python3"
+        python.unlink()
+        python.write_text(f"""#!{sys.executable}
+import os, sys
+from pathlib import Path
+if len(sys.argv) > 2 and Path(sys.argv[2]).name == 'finish-host.py':
+    sys.argv = sys.argv[2:]
+    source = Path(sys.argv[0]).read_text().replace('POLARIS = "/usr/bin/polaris"', 'POLARIS = "{self.bin / "polaris"}"')
+    exec(compile(source.replace('uid = os.geteuid()', 'uid = 1000'), sys.argv[0], 'exec'))
+else:
+    os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
+""")
+        python.chmod(0o755)
+        view = self.terminal([(REVIEW, "a\n"), ("Finish [", "d\n")], args=["--role", "both"])
+        self.assertNotIn("p = Open Polaris", view)
+        self.assertEqual(self.records("launches"), [["xdg-open", "https://localhost:50801/"]])
+        self.change(fail=["systemd-run", "--user"])
+        retry = self.terminal([(REVIEW, "a\n"), ("Finish [", "p\n")], args=["--role", "host"])
+        self.assertIn("Open https://localhost:50801/ in your desktop browser.", retry)
+        self.assertEqual(self.records("launches")[-1], ["xdg-open", "https://127.0.0.1:50801/"])
+
+    def test_finish_pending_deployment_keeps_the_restart_choice(self):
+        self.finish_desktop()
+        self.pending_update({"unrelated": "8"})
+        self.capture_package_completion()
+        prompt = "Restart this PC now to finish Polaris setup?"
+        eof = self.terminal([(REVIEW, "a\n"), (prompt, "\x04")], args=["--role", "both", "--plain"])
+        self.assertIn("Enter = Later.", eof)
+        self.assertNotIn("Nothing was changed.", eof)
+        self.assertNotIn("Finish [", eof)
+        self.assertNotIn(["systemctl", "reboot"], self.records("effects"))
+        # Apply can be queued before the rich review is drawn. Enter on the
+        # restart footer should retain Later and Up from Later selects Restart.
+        self.env.update(TERM="xterm-256color", LC_ALL="C.UTF-8")
+        for keys in ("\n", "\x1b[A\n"):
+            view = self.terminal([("Polaris + Nova installer", "a\n"), (prompt, keys)],
+                                 args=["--role", "both"], size=(80, 24))
+            self.assertNotIn("Finish [", view)
+            self.assertNotIn("Enter = Later.", view)
+            self.assertIn("> Later", view)
+        self.assertEqual(self.records("effects").count(["systemctl", "reboot"]), 1)
+        self.assertFalse(self.records("launches"))
 
 
 if __name__ == "__main__":

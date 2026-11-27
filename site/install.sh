@@ -421,6 +421,10 @@ nova_tmp=''
 phase=''
 host_result=''
 installer_restart_pending=0
+probe_finish_console=0
+finish_setup_deferred=0
+finish_nova_ref=''
+finish_console_url=''
 choice_tty=''
 restore_choice_tty() {
   if [ -n "$choice_tty" ]; then stty "$choice_tty" <&5; choice_tty=''; fi
@@ -1120,12 +1124,14 @@ install_host() {
     # Not fatal. The package is installed either way, and setup-host can be
     # re-run; failing here would make a working install look like a failed one.
     if setup_host_run; then
+      probe_finish_console=1
       if [ -n "$log_file" ]; then
         summarize_setup "$last_output"
       else
         step_done 'host setup finished'
       fi
     else
+      finish_setup_deferred=1
       note 'Host setup did not finish. Polaris is installed; run this yourself:'
       note "  $setup_command"
     fi
@@ -1196,9 +1202,14 @@ install_host() {
       labelled 'Set up' 8 "$setup_command"
     fi
   fi
-  if ! host_options_selected; then labelled 'Start Polaris' 13 'polaris (in your desktop session)'; fi
-  if [ -z "$installed_before" ]; then console_route=welcome; else console_route=login; fi
-  say "Manage this host - open Polaris: https://localhost:47990/#/$console_route"
+  collect_finish_console
+  if [ -n "$finish_console_url" ]; then
+    say "Polaris console ready: $finish_console_url"
+  else
+    if ! host_options_selected; then labelled 'Start Polaris' 13 'polaris (in your desktop session)'; fi
+    if [ -z "$installed_before" ]; then console_route=welcome; else console_route=login; fi
+    say "Manage this host - open Polaris: https://localhost:${finish_console_port:-47990}/#/$console_route"
+  fi
   say 'Open Nova on the playing device. Request pairing there, then approve it in Polaris.'
   if [ "$dry_run" -eq 0 ]; then host_service_state; fi
   say 'Browser window and pairing readiness were not checked.'
@@ -1714,39 +1725,17 @@ manage_nova() {
   elif [ "$after" = "$nova_before" ]; then say "Nova $channel was already installed at $after."
   else say "Updated Nova $channel from $nova_before to $after."; fi
   nova_process_state
+  finish_nova_ref=$nova_ref
+  finish_nova_commit=$after
   verified_ready 'Nova installation verified'
   say "Open Nova: $(nova_launch)"
   say 'In Nova, choose the PC you want to play from.'
 }
 
-# Keep the same completion code for this boot and the next desktop login.
+# Use the same console reader from the finish picker, setup and next login.
 # The original script may have arrived through curl and have no pathname.
-finish_ostree_host() {
-  case "${enable_kms:-0}:${enable_headless:-0}" in
-    0:0) case "$1" in options-*) return 0 ;; esac ;;
-    0:1|1:0|1:1) ;;
-    *) die 'Invalid host options.' ;;
-  esac
-  if [ "$dry_run" -eq 1 ]; then
-    case "$1" in
-      options-*) note 'Apply the selected host options for your account.' ;;
-      *) note 'Set up input, start the Polaris desktop service and check its local console.' ;;
-    esac
-    if [ "${enable_kms:-0}${enable_headless:-0}" != 00 ]; then
-      set -- /usr/bin/polaris --setup-host
-      [ "${enable_kms:-0}" -eq 0 ] || set -- "$@" --enable-kms
-      [ "${enable_headless:-0}" -eq 0 ] || set -- "$@" --enable-headless-boot
-      if [ "$guided" -eq 1 ]; then show_command "sudo -H $(command_words "$@")"
-      else show_command "sudo -n -H $(command_words "$@")"; fi
-    fi
-    note 'If a reboot is needed, finish automatically at the next desktop login.'
-    return 0
-  fi
-  if [ -z "$key_dir" ]; then
-    key_dir="$(mktemp -d)" || die 'Could not prepare host setup.'
-  fi
-  finish_program="$key_dir/finish-host.py"
-  cat > "$finish_program" <<'POLARIS_FINISH'
+host_completion_program() {
+  cat <<'POLARIS_FINISH'
 import fcntl
 import json
 import os
@@ -1782,6 +1771,7 @@ kms, headless, manager = sys.argv[7:10] if len(sys.argv) >= 10 else ("0", "0", "
 next_deployment = sys.argv[10] if len(sys.argv) > 10 else "-"
 uid = os.geteuid()
 restart_pending = False
+finish_action = "deferred"
 
 
 def run(*args, check=True):
@@ -1937,6 +1927,8 @@ def console_ready(port):
     # Polaris generates its own host certificate. This unauthenticated
     # readiness request stays on loopback and never follows redirects.
     listeners = run("ss", "-H", "-ltnpe", f"sport = :{port}", check=False)
+    if listeners.returncode:
+        return None
     packaged = (Path(POLARIS), Path("/usr/libexec/polaris/polaris-kms"))
     kms = kms_service_socket() if "cgroup:" in listeners.stdout else None
     polaris_listeners = []
@@ -1952,6 +1944,8 @@ def console_ready(port):
             continue
         for pid in pids:
             try:
+                if mode == "console-target" and Path(f"/proc/{pid}").stat().st_uid != uid:
+                    continue
                 exe = Path(f"/proc/{pid}/exe").resolve(strict=True)
                 if any(binary.is_file() and binary.resolve() == exe for binary in packaged):
                     polaris_listeners.append(fields[3].rsplit(":", 1)[0])
@@ -1970,11 +1964,12 @@ def console_ready(port):
             except ValueError:
                 continue
             if isinstance(data, dict) and data.get("status") is True and isinstance(data.get("locale"), str):
-                return True
-    return False
+                return address
+    return None
 
 
 def start_desktop(deployment, plan, keep_job=False):
+    global finish_action
     port = console_port()
     if console_ready(port):
         # An instance launched by the player may already be streaming.
@@ -1998,14 +1993,23 @@ def start_desktop(deployment, plan, keep_job=False):
         print("\r", end="")
     print(f"{check}Polaris console ready\n  {url}", flush=True)
     append_log(f"Polaris console ready\n  {url}\n")
+    if not keep_job:
+        finish_action = "check-console"
     opener = shutil.which("xdg-open")
-    if interactive and opener and not os.environ.get("SSH_CONNECTION") and (
-            os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY")):
+    local_display = os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY", "").startswith((":", "unix:", "unix/:"))
+    remote_shell = any(os.environ.get(k) for k in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"))
+    if interactive and opener and local_display and not remote_shell:
         # A desktop terminal or the one-shot login job can close as soon as we finish.
         # Give the browser its own lifetime in the signed-in user's service manager.
-        launch = run("systemd-run", "--user", "--quiet", "--collect", "--", opener, url, check=False)
-        if launch.returncode:
+        try:
+            launch = run("systemd-run", "--user", "--quiet", "--collect", "--", opener, url, check=False)
+        except OSError:
+            launch = None
+        if launch is None or launch.returncode:
             print(f"Open {url} in your desktop browser.")
+        elif not keep_job:
+            finish_action = "browser-requested"
+            print(f"Browser launch requested. If needed, open {url}")
 
 
 def service_state():
@@ -2169,7 +2173,7 @@ def apply_options(deployment, plan, mutable):
 
 
 def activate_options(deployment, plan, mutable, details):
-    global restart_pending
+    global restart_pending, finish_action
     account_home = Path(pwd.getpwuid(uid).pw_dir)
     active, parked = kms_files(account_home)
     pending = plan["kms"] and helper_drop_in(parked)
@@ -2244,6 +2248,7 @@ def activate_options(deployment, plan, mutable, details):
         start_desktop(deployment, plan, keep_job=pending)
     elif not pending:
         clear_login_job(deployment, plan)
+        finish_action = "check-console"
 
 
 def check_packages(deployment, plan):
@@ -2322,6 +2327,14 @@ def finish(deployment, plan):
 
 def main():
     global target, log_path
+    if mode == "console-target":
+        port = console_port()
+        try:
+            address = console_ready(port)
+        except OSError:
+            address = None
+        print(port, address or "unavailable")
+        return
     if mode in ("options-now", "options-after-reboot") and not target and manager in ("dnf", "pacman"):
         target = manager
     if mode not in ("now", "after-reboot", "login", "options-now", "options-after-reboot") or (
@@ -2371,10 +2384,43 @@ try:
     main()
     if restart_pending and mode in ("now", "options-now"):
         sys.exit(75)  # The shell offers its normal Later / Restart choice.
+    if sys.argv[11:] == ["finish-actions"]:
+        if finish_action == "check-console":
+            sys.exit(76)  # Check the console before offering a browser.
+        if finish_action == "deferred":
+            sys.exit(77)  # Keep the existing login or boot handoff.
 except (OSError, ValueError, RuntimeError, KeyError) as error:
     append_log(f"Polaris setup could not finish. {error}\n")
     sys.exit(f"Polaris setup could not finish. {error}")
 POLARIS_FINISH
+}
+
+finish_ostree_host() {
+  case "${enable_kms:-0}:${enable_headless:-0}" in
+    0:0) case "$1" in options-*) return 0 ;; esac ;;
+    0:1|1:0|1:1) ;;
+    *) die 'Invalid host options.' ;;
+  esac
+  if [ "$dry_run" -eq 1 ]; then
+    case "$1" in
+      options-*) note 'Apply the selected host options for your account.' ;;
+      *) note 'Set up input, start the Polaris desktop service and check its local console.' ;;
+    esac
+    if [ "${enable_kms:-0}${enable_headless:-0}" != 00 ]; then
+      set -- /usr/bin/polaris --setup-host
+      [ "${enable_kms:-0}" -eq 0 ] || set -- "$@" --enable-kms
+      [ "${enable_headless:-0}" -eq 0 ] || set -- "$@" --enable-headless-boot
+      if [ "$guided" -eq 1 ]; then show_command "sudo -H $(command_words "$@")"
+      else show_command "sudo -n -H $(command_words "$@")"; fi
+    fi
+    note 'If a reboot is needed, finish automatically at the next desktop login.'
+    return 0
+  fi
+  if [ -z "$key_dir" ]; then
+    key_dir="$(mktemp -d)" || die 'Could not prepare host setup.'
+  fi
+  finish_program="$key_dir/finish-host.py"
+  host_completion_program > "$finish_program" || die 'Could not prepare host setup.'
   case "$1" in after-reboot|options-after-reboot) installer_restart_pending=1 ;; esac
   # A combined install reports the verified host immediately and saves its
   # one glint for the verified player at the end.
@@ -2385,18 +2431,23 @@ POLARIS_FINISH
     desktop_uid="$(id -u -- "$SUDO_USER")" || die 'Could not find the desktop user.'
     [ "$desktop_uid" != 0 ] || die 'Host options need a non-root desktop account.'
     # A user-owned copy can also become the next-login helper.
-    sudo -H -u "$SUDO_USER" env XDG_RUNTIME_DIR="/run/user/$desktop_uid" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$desktop_uid/bus" sh -c '
+    as_desktop_user sh -c '
       set -eu
       umask 077
       program="$(mktemp)"
       trap '\''rm -f -- "$program"'\'' EXIT
       cat > "$program"
       python3 -I "$program" "$@"
-    ' sh "$1" "${2:-}" "$guided" "" "$host_star" "$ready_check" "${enable_kms:-0}" "${enable_headless:-0}" "$manager" "${pending_checksum:--}" < "$finish_program" || finish_status=$?
+    ' sh "$1" "${2:-}" "$guided" "" "$host_star" "$ready_check" "${enable_kms:-0}" "${enable_headless:-0}" "$manager" "${pending_checksum:--}" finish-actions < "$finish_program" || finish_status=$?
   else
-    python3 -I "$finish_program" "$1" "${2:-}" "$guided" "$log_file" "$host_star" "$ready_check" "${enable_kms:-0}" "${enable_headless:-0}" "$manager" "${pending_checksum:--}" || finish_status=$?
+    python3 -I "$finish_program" "$1" "${2:-}" "$guided" "$log_file" "$host_star" "$ready_check" "${enable_kms:-0}" "${enable_headless:-0}" "$manager" "${pending_checksum:--}" finish-actions || finish_status=$?
   fi
-  case "$finish_status" in 75) installer_restart_pending=1 ;; *) return "$finish_status" ;; esac
+  case "$finish_status" in
+    75) installer_restart_pending=1 ;;
+    76) probe_finish_console=1 ;;
+    77) finish_setup_deferred=1 ;;
+    *) return "$finish_status" ;;
+  esac
 }
 
 # A user unit and a Flatpak process are observations about different things.
@@ -3003,6 +3054,105 @@ system_details() {
   say "Manual player: $nova_manual"
 }
 
+local_finish_desktop() {
+  [ "$guided" -eq 1 ] && [ "$dry_run" -eq 0 ] && [ "$operation" = install ] &&
+    [ "$installer_restart_pending" -eq 0 ] && [ "$finish_setup_deferred" -eq 0 ] && [ "${reboot_first:-0}" -eq 0 ] &&
+    [ "${ostree_action:-}" != after-reboot ] &&
+    [ -z "${SSH_CONNECTION:-}${SSH_CLIENT:-}${SSH_TTY:-}" ] || return 1
+  if [ -z "$SUDO" ]; then
+    [ -n "${SUDO_USER:-}" ] && [ -n "${desktop_uid:-}" ] && [ "$desktop_uid" != 0 ] || return 1
+  fi
+  [ -n "${WAYLAND_DISPLAY:-}" ] && return 0
+  case "${DISPLAY:-}" in :*|unix:*|unix/:*) return 0 ;; *) return 1 ;; esac
+}
+
+# Console configuration, the user manager and the opener belong to the player.
+# A root invocation can manage Polaris for the account that invoked sudo.
+as_desktop_user() {
+  if [ -n "$SUDO" ]; then "$@"; return; fi
+  [ -n "${desktop_uid:-}" ] && [ "$desktop_uid" != 0 ] || return 1
+  if [ -n "${DISPLAY:-}" ]; then set -- "DISPLAY=$DISPLAY" "$@"; fi
+  if [ -n "${WAYLAND_DISPLAY:-}" ]; then set -- "WAYLAND_DISPLAY=$WAYLAND_DISPLAY" "$@"; fi
+  if [ -n "${XAUTHORITY:-}" ]; then set -- "XAUTHORITY=$XAUTHORITY" "$@"; fi
+  if [ -n "${SSH_CONNECTION:-}${SSH_CLIENT:-}${SSH_TTY:-}" ]; then
+    set -- "SSH_CONNECTION=${SSH_CONNECTION:-}" "SSH_CLIENT=${SSH_CLIENT:-}" "SSH_TTY=${SSH_TTY:-}" "$@"
+  fi
+  sudo -H -u "$SUDO_USER" env XDG_RUNTIME_DIR="/run/user/$desktop_uid" \
+    DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$desktop_uid/bus" "$@"
+}
+
+collect_finish_console() {
+  finish_console_url='' finish_console_port=''
+  [ "$probe_finish_console" -eq 1 ] && local_finish_desktop || return 0
+  target="$(host_completion_program | as_desktop_user python3 -I - console-target '' 0 2>/dev/null)" || return 0
+  port=${target%% *}
+  case "$port" in ''|*[!0-9]*) return 0 ;; esac
+  finish_console_port=$port
+  case "${target#* }" in
+    '127.0.0.1'|'[::1]') finish_console_url="https://${target#* }:$port/" ;;
+  esac
+}
+
+launch_finish_app() {
+  # Drop the controlling terminal and its descriptors. When a user manager is
+  # available, also move the app out of the terminal's service cgroup while
+  # preserving this desktop's display and per-user Flatpak environment.
+  as_desktop_user sh -c '
+    if [ -S "${XDG_RUNTIME_DIR:-}/systemd/private" ] && command -v systemd-run >/dev/null 2>&1; then
+      set -- systemd-run --user --scope --quiet -- "$@"
+    fi
+    setsid --wait "$@" </dev/null >/dev/null 2>&1 5<&- &
+    launch_pid=$!
+    sleep 0.5
+    kill -0 "$launch_pid" 2>/dev/null || wait "$launch_pid"
+  ' sh "$@"
+}
+
+finish_actions() {
+  if [ "$manager" = rpm-ostree ]; then collect_finish_console; fi
+  finish_default=''
+  while [ -n "$finish_nova_ref$finish_console_url" ]; do
+    set --
+    shortcuts=''
+    if [ -n "$finish_nova_ref" ]; then
+      set -- 'n|Open Nova'
+      shortcuts='n = Open Nova, '
+    fi
+    if [ -n "$finish_console_url" ]; then
+      set -- "$@" 'p|Open Polaris'
+      shortcuts="${shortcuts}p = Open Polaris, "
+    fi
+    action_answer "Finish [${shortcuts}d = Done]:" "${finish_default:-${1%%|*}}" "$@" 'd|Done' || return 0
+    case "$choice" in
+      n|N)
+        [ -n "$finish_nova_ref" ] || continue
+        if [ "$(flatpak info --user --show-commit "$finish_nova_ref" 2>/dev/null)" != "$finish_nova_commit" ]; then
+          say 'Could not confirm the installed Nova commit. Run the installer again to verify it.'
+        elif launch_finish_app flatpak run --user "$finish_nova_ref" --standalone; then
+          say "Nova launch requested. If it does not appear, run: $(nova_launch)"
+        else
+          say "Could not launch Nova. Run in your desktop terminal: $(nova_launch)"
+        fi
+        finish_nova_ref='' ;;
+      p|P)
+        [ -n "$finish_console_url" ] || continue
+        selected_url=$finish_console_url
+        collect_finish_console
+        if [ "$finish_console_url" != "$selected_url" ]; then
+          say "Polaris could not be verified again at $selected_url. Check that Polaris is running."
+        elif launch_finish_app xdg-open "$selected_url"; then
+          say "Browser launch requested. If needed, open $selected_url"
+        else
+          say "Could not launch the browser. Open $selected_url in your desktop browser."
+        fi
+        finish_console_url='' ;;
+      d|D|done|Done|q|Q) return 0 ;;
+      *) continue ;;
+    esac
+    finish_default=d
+  done
+}
+
 banner='Polaris + Nova installer'
 if [ "$guided" -eq 0 ] && [ "$role" = host ]; then banner='Polaris installer'; fi
 printf '%s%s%s %s %s\n' "$c_bold" "$banner" "$c_off" "$sep" "${PRETTY_NAME:-$distro}"
@@ -3029,9 +3179,15 @@ show_log_path
 if [ "$installer_restart_pending" -eq 1 ] && [ "$guided" -eq 1 ]; then
   if ( : </dev/tty ) 2>/dev/null; then
     exec 5</dev/tty
-    answer 'Restart this PC now to finish Polaris setup? [y/N] Up/Down to choose, Enter = Later.' n \
+    restart_question='Restart this PC now to finish Polaris setup?'
+    if panel_fits 'n|Later' 'y|Restart now'; then say "$restart_question"; fi
+    action_answer "$restart_question [y/N] Up/Down to choose, Enter = Later." n \
       'n|Later' 'y|Restart now' || choice=n
     exec 5<&-
     case "$choice" in y|Y|yes|Yes) systemctl reboot ;; esac
   fi
+elif local_finish_desktop && ( : </dev/tty ) 2>/dev/null; then
+  exec 5</dev/tty
+  finish_actions
+  exec 5<&-
 fi

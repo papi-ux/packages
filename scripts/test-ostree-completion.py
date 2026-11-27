@@ -403,7 +403,8 @@ class DesktopSetup(unittest.TestCase):
 
     def test_shell_shows_the_admin_command_and_translates_only_the_reboot_signal(self):
         source = INSTALLER.read_text()
-        function = source[source.index("finish_ostree_host() {"):source.index("\n}\n", source.index("POLARIS_FINISH\n  ")) + 3]
+        function = source[source.index("host_completion_program() {"):
+                          source.index("\n}\n", source.index("finish_ostree_host() {")) + 3]
         script = function + """
 key_dir=$1 dry_run=$2 guided=$3 status=$4
 enable_kms=1 enable_headless=1 manager=dnf log_file= ready_star= ready_check='[ok] '

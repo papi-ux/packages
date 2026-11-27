@@ -57,6 +57,8 @@ if tool == "id":
         print(state.get("uid", 1000))
     elif args == ["-un"]:
         print("player")
+    elif args == ["-u", "--", "player"]:
+        print(1000)
     else:
         reject()
 elif tool == "uname":
@@ -85,11 +87,26 @@ elif tool == "cat":
 elif tool == "sudo":
     record("privilege")
     command = list(args)
+    if command[:7] == ["-H", "-u", "player", "env", "XDG_RUNTIME_DIR=/run/user/1000",
+                       "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus", "DISPLAY=:115"]:
+        # Represent the player's session inside the fixture, including a
+        # different config directory from the simulated root process.
+        os.environ.update(XDG_CONFIG_HOME=str(root / "player-config"), XDG_RUNTIME_DIR=str(root / "runtime"))
+        if command[7] not in ("sh", "python3"):
+            reject()
+        os.execv(str(root / "bin" / command[7]), command[7:])
     while command and command[0] in ("-n", "-H"):
         command.pop(0)
     if not command or command[0] not in {"install", "rpm", "rpm-ostree", "pacman", "pacman-key", "tee", "dnf", "polaris"}:
         reject()
     os.execv(str(root / "bin" / command[0]), command)
+elif tool == "ss" and args[:2] == ["-H", "-ltnpe"]:
+    port = state.get("console_port")
+    if port and args[2] == f"sport = :{port}":
+        group = state.get("listener_group", "/fixture/polaris.service")
+        print(f"LISTEN 0 128 127.0.0.1:{port} *:* uid:1000 cgroup:{group}")
+elif tool == "curl" and args[-1] == f"https://127.0.0.1:{state.get('console_port')}/api/configLocale":
+    print(state.get("console_reply", '{"status":true,"locale":"en"}'))
 elif tool == "curl":
     effect()
     if args[-1].endswith("/PUBLISHED_TAG"):
@@ -251,6 +268,27 @@ elif tool == "tee" and args == ["-a", "/etc/pacman.conf"]:
 elif tool == "systemctl" and args == ["--user", "is-active", "polaris.service"]:
     print(state.get("service", "inactive"))
     sys.exit(0 if state.get("service") == "active" else 3)
+elif tool == "systemctl" and args == ["--user", "show", "polaris.service",
+                                     "--property=ActiveState,MainPID,ExecStart,ControlGroup"]:
+    print("ActiveState=active\nMainPID=27\nControlGroup=/fixture/polaris.service")
+    print("ExecStart={ path=/usr/libexec/polaris/polaris-kms ; }")
+elif tool == "systemctl" and args in (["--user", "daemon-reload"], ["--user", "enable", "polaris.service"], ["reboot"]):
+    effect()
+elif tool == "systemd-run" and args[:4] in (["--user", "--quiet", "--collect", "--"],
+                                            ["--user", "--scope", "--quiet", "--"]):
+    effect()
+    if Path(args[4]).name not in ("xdg-open", "flatpak"):
+        reject()
+    os.execv(str(root / "bin" / Path(args[4]).name), args[4:])
+elif tool == "setsid" and args[:1] == ["--wait"]:
+    # Some developer hosts lack util-linux. The real Fedora lane uses setsid.
+    os.setsid()
+    os.execvp(args[1], args[1:])
+elif tool == "xdg-open" or (tool == "flatpak" and args[:1] == ["run"]):
+    effect()
+    record("launches")
+    if state.get("launch_failure"):
+        sys.exit(19)
 elif tool == "flatpak" and args == ["ps", "--columns=application"]:
     if state.get("ps_failed"):
         sys.exit(9)
