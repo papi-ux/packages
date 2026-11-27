@@ -60,13 +60,9 @@ class RoleInstaller(unittest.TestCase):
             'else\n  exec ' + shlex.quote(str(self.command_python.absolute())) + ' "$@"\nfi\n'
         )
         python.chmod(0o755)
-        # The command fixture itself must still run when the modeled OS lacks Python.
-        boundary = self.case / "command.py"
-        boundary.write_text(BOUNDARY.read_text().replace("#!/usr/bin/env python3", "#!" + sys.executable, 1))
-        boundary.chmod(0o755)
         for cmd in ("cat", "id", "uname", "stat", "sudo", "curl", "rpmkeys", "rpm", "dnf", "install",
                     "polaris", "rpm-ostree", "pacman", "pacman-key", "tee", "flatpak", "systemctl"):
-            (self.bin / cmd).symlink_to(boundary)
+            (self.bin / cmd).symlink_to(BOUNDARY)
         self.env = dict(PATH=str(self.bin), HOME=str(self.case / "home"),
                         XDG_CONFIG_HOME=str(self.case / "config"), XDG_DATA_HOME=str(self.case / "data"),
                         XDG_CACHE_HOME=str(self.case / "cache"), TMPDIR=str(self.case / "tmp"),
@@ -674,6 +670,14 @@ else:
 
     def test_atomic_host_without_python_refuses_install_before_apply(self):
         self.change(ostree=True)
+        # Keep the simulated system commands executable when Python is absent from PATH.
+        boundary = self.case / "command.py"
+        boundary.write_text(BOUNDARY.read_text().replace("#!/usr/bin/env python3", "#!" + sys.executable, 1))
+        boundary.chmod(0o755)
+        for command in self.bin.iterdir():
+            if command.is_symlink() and command.resolve() == BOUNDARY:
+                command.unlink()
+                command.symlink_to(boundary)
         (self.bin / "python3").unlink()
         view = self.run_cli("--role", "host", "--yes", "--no-setup", status=1)
         self.assertIn("Python 3 is required to check the rpm-ostree deployment", view)
