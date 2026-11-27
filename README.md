@@ -100,24 +100,28 @@ signing rather than trusting the exit code.
 ### Choose what this PC does
 
 Run the installer as your desktop user. At a terminal, including with the
-one-command pipe, it shows the detected OS, edition, desktop, package route
-and manual guides. Type a role number and press Enter.
+one-command pipe, it asks what you want to do on this PC. Type a role number
+and press Enter.
 
 | Role | What Apply changes | What to open afterwards |
 | --- | --- | --- |
-| Stream from this PC | The signed system package `polaris` and, if selected, host input setup. An installed `polaris-kms` stays in step on upgrade. | On Bazzite with host setup selected, the installer starts Polaris and opens the local web console. On other hosts, start `polaris` in the desktop session. Approve the playing device in the console. |
-| Play on this device | The desktop user's signed Nova Stable or Beta Flatpak and KDE 6.10 runtime. | Run the displayed `flatpak run --user … --standalone` command and choose the streaming PC in Nova. |
-| Both on this PC | The reviewed host operation followed by the reviewed player operation. | The Polaris console manages the host. Nova opens the player. |
+| Stream games from this PC | The signed system package `polaris` and, if selected, host input setup. An installed `polaris-kms` stays in step on upgrade. | On Bazzite with host setup selected, the installer starts Polaris and opens the local web console. On other hosts, start `polaris` in the desktop session. Approve the playing device in the console. |
+| Play games from another PC | The desktop user's signed Nova Stable or Beta Flatpak and KDE 6.10 runtime. | Run the displayed `flatpak run --user … --standalone` command and choose the streaming PC in Nova. |
+| Do both | The reviewed host operation followed by the reviewed player operation. | The Polaris console manages the host. Nova opens the player. |
 
-The review shows commands, package IDs, privilege and next actions. Use `h`
-to change host setup where applicable, `c` to change Nova's branch, `b` for
-roles and `q` to quit. Only `a` applies the reviewed plan.
+The review repeats your choice and shows what will change, who it affects, and
+when a restart may be needed. Open **Details and options** with `d` for the
+commands, sources, package IDs, access and manual guides. Use `h` to change
+host setup, `c` to change the Nova branch, `b` for roles and `q` to quit.
+Press `a` to apply the reviewed plan.
 
 The role picker shows the Polaris mascot raising a hand. The figure is still
 and the picker accepts input immediately. Narrow terminals (under 40 columns),
 non-UTF-8 locales and plain mode show a short text description. Use `--plain`,
 `NO_COLOR=1` or `TERM=dumb` for plain output. `--reduced-motion` also keeps
-installation progress still.
+installation progress still. In an interactive UTF-8 terminal a North Star glints once
+when the Polaris console answers or Nova verifies. The verified player result
+includes the **Open Nova** command for the branch you installed.
 
 ```sh
 curl -fsSL https://repo.papi-ux.com/install.sh | sh
@@ -137,7 +141,7 @@ an update already staged for the next boot and adds Polaris to that deployment
 if needed. To remove Polaris while an update is pending, boot into that
 deployment first.
 
-On Bazzite, choose **Stream from this PC** and **Apply**. For a compatible
+On Bazzite, choose **Stream games from this PC** and **Apply**. For a compatible
 first install, the installer activates the package on the current boot, checks
 controller input, enables the desktop service, and opens the console after it
 answers. A first-time user creates their console login there. A returning user

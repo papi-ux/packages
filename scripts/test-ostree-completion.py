@@ -80,12 +80,14 @@ class DesktopSetup(unittest.TestCase):
             self.fail(f"unexpected command {args}")
         return subprocess.CompletedProcess(args, result, output)
 
-    def invoke(self, mode, target="", guided="1", log="", program=None):
+    def invoke(self, mode, target="", guided="1", log="", program=None, frames=(), tty=False):
         output = io.StringIO()
+        output.isatty = lambda: tty
+        self.output = output
         tick = iter(range(0, 200, 5))
         with contextlib.ExitStack() as ctx:
             ctx.enter_context(patch.dict(os.environ, self.env, clear=True))
-            ctx.enter_context(patch.object(sys, "argv", [str(program or self.program), mode, target, guided, log]))
+            ctx.enter_context(patch.object(sys, "argv", [str(program or self.program), mode, target, guided, log, *frames]))
             ctx.enter_context(patch("os.geteuid", return_value=1000))
             ctx.enter_context(patch("subprocess.run", side_effect=self.command))
             ctx.enter_context(patch("time.monotonic", side_effect=lambda: next(tick)))
@@ -98,7 +100,7 @@ class DesktopSetup(unittest.TestCase):
     def test_install_and_rerun_preserve_a_running_service(self):
         log = self.home / "install.log"
         result = self.invoke("now", log=str(log))
-        self.assertIn("Polaris is ready", result)
+        self.assertIn("Polaris console ready", result)
         self.assertNotIn("Start Polaris directly", result)
         self.assertIn("Start Polaris directly", log.read_text())
         self.assertIn(["systemctl", "--user", "enable", "--now", "polaris.service"], self.calls)
@@ -122,17 +124,29 @@ class DesktopSetup(unittest.TestCase):
     def test_no_ready_result_on_wrong_body_or_unauthorized_setup(self):
         self.wrong_reply = True
         with self.assertRaisesRegex(SystemExit, "did not answer"):
-            self.invoke("now")
+            self.invoke("now", frames=("✦", "✓ "), tty=True)
+        self.assertNotIn("✦", self.output.getvalue())
+        self.assertNotIn("Polaris console ready", self.output.getvalue())
         self.assertFalse(self.opened)
         self.admin_needed = self.denied = True
         with self.assertRaisesRegex(SystemExit, "local authentication required"):
             self.invoke("now")
+        self.assertNotIn("Polaris console ready", self.output.getvalue())
+
+    def test_ready_cue_requires_the_live_console(self):
+        frames = ("✦", "✓ ")
+        pending = self.invoke("after-reboot", A, frames=frames, tty=True)
+        self.assertNotIn("✦", pending)
+        self.assertNotIn("Polaris console ready", pending)
+        self.assertIn("✦\r✓ Polaris console ready\n  https://localhost:47990/",
+                      self.invoke("now", frames=frames, tty=True, log=str(self.home / "missing/log")))
+        self.assertNotIn("✦", self.invoke("now", frames=frames, tty=False))
 
     def test_kms_socket_without_visible_pid_completes_login(self):
         self.serving = True
         self.hidden_listener_group = self.unit_group
         self.invoke("after-reboot", A)
-        self.assertIn("Polaris is ready", self.invoke("login", A, program=self.helper))
+        self.assertIn("Polaris console ready", self.invoke("login", A, program=self.helper))
         self.assertFalse(self.job.exists())
         self.assertFalse(any("--now" in call for call in self.calls))
 
@@ -163,7 +177,7 @@ class DesktopSetup(unittest.TestCase):
         self.assertIn("still waiting", self.invoke("login", A, program=self.helper))
         self.assertFalse(self.opened)
         self.booted, self.staged = A, None
-        self.assertIn("Polaris is ready", self.invoke("login", A, program=self.helper))
+        self.assertIn("Polaris console ready", self.invoke("login", A, program=self.helper))
         self.assertFalse(self.job.exists())
         self.assertFalse(self.helper.exists())
 

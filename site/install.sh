@@ -1474,6 +1474,16 @@ def atomic_write(path, data, permissions):
             Path(temp.name).unlink(missing_ok=True)
 
 
+def append_log(text):
+    if log_path:
+        try:
+            with open(log_path, "a") as stream:
+                stream.write(text)
+        except OSError:
+            # A full or removed log must not prevent setup or opening the console.
+            pass
+
+
 def queued_target():
     if desktop.is_file():
         lines = desktop.read_text().splitlines()
@@ -1600,9 +1610,7 @@ def start_desktop():
             clear_login_job(target)
         raise RuntimeError("The selected Polaris package is unavailable on this boot.")
     details = setup_input()
-    if log_path:
-        with open(log_path, "a") as stream:
-            stream.write(details)
+    append_log(details)
     for line in details.splitlines():
         if line.startswith("Start Polaris directly with `polaris`"):
             continue
@@ -1641,9 +1649,7 @@ def start_desktop():
         time.sleep(0.08)
         print("\r", end="")
     print(f"{check}Polaris console ready\n  {url}", flush=True)
-    if log_path:
-        with open(log_path, "a") as stream:
-            print(f"Polaris console ready\n  {url}", file=stream)
+    append_log(f"Polaris console ready\n  {url}\n")
     opener = shutil.which("xdg-open")
     if interactive and opener and not os.environ.get("SSH_CONNECTION") and (
             os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY")):

@@ -46,7 +46,7 @@ class RoleInstaller(unittest.TestCase):
             path.parent.mkdir(parents=True)
             path.write_text("fixture player data\n")
         for cmd in ("sh", "awk", "chmod", "cut", "date", "grep", "head", "mkdir", "mktemp",
-                    "rm", "sed", "sha256sum", "stty", "tail", "tr", "wc"):
+                    "rm", "sed", "sha256sum", "sleep", "stty", "tail", "tr", "wc"):
             (self.bin / cmd).symlink_to(shutil.which(cmd))
         (self.bin / "python3").symlink_to(sys.executable)
         for cmd in ("cat", "id", "uname", "stat", "sudo", "curl", "rpmkeys", "rpm", "dnf", "install",
@@ -98,6 +98,7 @@ class RoleInstaller(unittest.TestCase):
         return text
 
     def terminal(self, steps, args=(), argv=None, status=0, size=None):
+        effects_before = len(self.records("effects"))
         argv = argv or [INSTALL_SH, str(SOURCE), *args]
         stem = self.capture(argv, "tty")
         pid, fd = pty.fork()
@@ -156,7 +157,7 @@ class RoleInstaller(unittest.TestCase):
         view = transcript.decode().replace("\r\n", "\n")
         self.assertFalse(pending, f"missing keyboard prompt: {pending}: {view}")
         self.assertEqual(code, status, view)
-        self.assertTrue(all(row["effectsSoFar"] == 0 for row in inputs), inputs)
+        self.assertTrue(all(row["effectsSoFar"] == effects_before for row in inputs), inputs)
         return view
 
     def no_changes(self):
@@ -167,7 +168,13 @@ class RoleInstaller(unittest.TestCase):
         self.assertEqual((self.case / "pacman.conf").read_text(), "[core]\n")
 
     def test_quit_before_apply(self):
-        view = self.terminal([(CHOOSER, "3\n"), (REVIEW, "q\n")])
+        view = self.terminal([(CHOOSER, "3\n"), (REVIEW, "d\n"), (REVIEW, "q\n")])
+        compact = view.split(REVIEW, 1)[0]
+        self.assertIn("\nDo both\n", compact)
+        self.assertIn("Administrator access", compact)
+        self.assertIn("Your account", compact)
+        self.assertNotIn("$ sudo", compact)
+        self.assertNotIn("Host manager:", compact)
         self.assertIn("Nothing was changed.", view)
         self.assertIn("sudo dnf install -y polaris", view)
         self.assertIn(APP + "stable", view)
@@ -189,7 +196,7 @@ class RoleInstaller(unittest.TestCase):
         rows = [line for line in plain.splitlines() if re.search(r"[\u2800-\u28ff]", line)]
         self.assertEqual(len(rows), 11, "the opening frame must show the traced Polaris figure")
         trace = "\n".join(rows) + "\n"
-        self.assertIn(trace, plain[:plain.index("  1  Stream from this PC")])
+        self.assertIn(trace, plain[:plain.index("  1  Stream games from this PC")])
         self.assertEqual(hashlib.sha256(trace.encode()).hexdigest(),
                          "23889d780de29f095d73ec27c13dd756b9cfa5eb3852b76af856230c00ad22d1")
         self.assertNotIn("\x1b", plain)
@@ -207,7 +214,7 @@ class RoleInstaller(unittest.TestCase):
                 self.env.pop("NO_COLOR", None)
                 self.env.update(env)
                 frame = self.mascot_frame(args)
-                self.assertIn("Polaris raises a hand.\n\n  1  Stream from this PC - Polaris", frame)
+                self.assertIn("Polaris raises a hand.\n\n  1  Stream games from this PC - Polaris", frame)
                 self.assertTrue(frame.isascii())
                 if self.env["LC_ALL"] != "C":
                     self.assertNotIn("\x1b", frame)
@@ -226,9 +233,9 @@ class RoleInstaller(unittest.TestCase):
                 options = frame[frame.index("  1  "):]
                 self.assertTrue(all(len(line) <= columns for line in options.splitlines()), options)
                 if columns == 24:
-                    self.assertIn("  1  Stream from this PC\n     Polaris", options)
-                    self.assertIn("  2  Play on this device\n     Nova", options)
-                self.assertIn("  3  Both on this PC", options)
+                    self.assertIn("  1  Stream games from\n     this PC\n     Polaris", options)
+                    self.assertIn("  2  Play games from\n     another PC\n     Nova", options)
+                self.assertIn("  3  Do both", options)
 
     def test_mascot_reduced_motion_in_piped_role_frame(self):
         self.env.update(TERM="xterm-256color", LC_ALL="en_US.UTF-8")
@@ -240,14 +247,14 @@ class RoleInstaller(unittest.TestCase):
     def test_piped_entrypoint_edit_back_and_apply_both(self):
         # Same stdin topology as curl | sh. cat only supplies checked-in bytes.
         self.env.update(NO_COLOR="1", TERM="xterm-256color")
-        view = self.terminal([(CHOOSER, "3\n"), (REVIEW, "h\n"), (REVIEW, "b\n"),
+        view = self.terminal([(CHOOSER, "3\n"), (REVIEW, "d\n"), (REVIEW, "h\n"), (REVIEW, "b\n"),
                               (CHOOSER, "2\n"), (REVIEW, "c\n"), (REVIEW, "b\n"),
                               (CHOOSER, "3\n"), (REVIEW, "a\n")],
                              argv=[INSTALL_SH, "-c", '/bin/cat "$1" | "$2"', "fixture", str(SOURCE), INSTALL_SH])
         for label in ("Polaris raises a hand.", "Fedora Linux 45", "KDE Plasma Desktop", "Desktop: KDE",
-                      "Host manager: dnf", "Manual player:", "Stream from this PC", "Play on this device",
+                      "Host manager: dnf", "Manual player:", "Stream games from this PC", "Play games from another PC",
                       "User Flatpak (no sudo)", "Installed Polaris", "Installed Nova beta", "Manage this host",
-                      "Play on this PC - open Nova: flatpak run --user " + APP + "beta --standalone"):
+                      "Open Nova: flatpak run --user " + APP + "beta --standalone"):
             self.assertIn(label, view)
         self.assertNotIn("\x1b", view)
         self.assertNotIn(["polaris", "--setup-host"], self.records("effects"))
@@ -295,7 +302,8 @@ class RoleInstaller(unittest.TestCase):
     def test_uninstall_apply_never_upgrades(self):
         self.change(packages={"polaris": "old", "polaris-kms": "old", "unrelated": "7"})
         view = self.terminal([(CHOOSER, "\n"), (REVIEW, "\n"), (REVIEW, "a\n")], args=["--uninstall"])
-        self.assertIn("Uninstall | Stream from this PC", view)
+        self.assertIn("\nStream games from this PC\n", view)
+        self.assertIn("Remove polaris polaris-kms. Keep settings, pairing and library.", view)
         self.assertEqual([["rpm", "-e", "polaris", "polaris-kms"]], self.records("effects"))
         self.assertEqual({"unrelated": "7"}, self.state["packages"])
 
@@ -340,6 +348,7 @@ class RoleInstaller(unittest.TestCase):
         self.assertIn("sudo -n dnf install -y polaris", view)
         self.assertIn("flatpak install --user --noninteractive --no-deps --no-related nova " + APP + "beta", view)
         self.assertNotIn("Installed Nova", view)
+        self.assertNotIn("Nova installation verified", view)
         self.assertNotIn(CHOOSER, view)
         self.assertNotIn("Polaris raises a hand.", view)
         self.assertNotRegex(view, r"[\u2800-\u28ff]")
@@ -353,6 +362,8 @@ class RoleInstaller(unittest.TestCase):
         self.assertIn("nova", self.state["remotes"])
         self.assertNotIn(APP + "stable", self.state["refs"])
         self.assertNotIn("Installed Nova", view)
+        self.assertNotIn("Nova installation verified", view)
+        self.assertNotIn("Open Nova:", view)
 
     def test_both_first_command_failure_leaves_client_unattempted(self):
         self.change(fail=["dnf", "install"])
@@ -387,7 +398,12 @@ class RoleInstaller(unittest.TestCase):
 
     def test_missing_package_readback_is_failure(self):
         self.change(missing_app=True)
-        self.assertIn("could not be verified", self.run_cli("--role", "client", status=1))
+        self.env.update(TERM="xterm-256color", LC_ALL="C.UTF-8")
+        view = self.terminal([(CHOOSER, "2\na\n")], status=1)
+        self.assertIn("could not be verified", view)
+        self.assertNotIn("✦", view)
+        self.assertNotIn("Nova installation verified", view)
+        self.assertNotIn("Open Nova:", view)
 
     def test_ostree_clean_install_is_live_and_signed(self):
         self.change(ostree=True, layer_packages={"runtime": "1-1"})
@@ -502,7 +518,7 @@ class RoleInstaller(unittest.TestCase):
 
     def test_ostree_keyboard_review_explains_live_and_edits_setup(self):
         self.change(ostree=True)
-        view = self.terminal([(CHOOSER, "1\n"), (REVIEW, "h\n"), (REVIEW, "q\n")])
+        view = self.terminal([(CHOOSER, "1\n"), (REVIEW, "d\n"), (REVIEW, "h\n"), (REVIEW, "q\n")])
         self.assertIn("rpm-ostree apply-live --target", view)
         self.assertIn("start the Polaris desktop service", view)
         self.assertIn("Package only", view)
@@ -512,7 +528,7 @@ class RoleInstaller(unittest.TestCase):
         self.change(ostree=True)
         view = self.terminal([(CHOOSER, "1\n"),
                               (REVIEW, "a\n", lambda: self.pending_update({"unrelated": "8"})),
-                              (REVIEW, "q\n")])
+                              (REVIEW, "d\n"), (REVIEW, "q\n")])
         self.assertIn("The plan changed", view)
         self.assertIn("Keep the pending deployment: " + "d" * 64, view)
         self.no_changes()
@@ -582,7 +598,7 @@ class RoleInstaller(unittest.TestCase):
         def external_upgrade():
             self.change(packages={"unrelated": "7", "polaris": "old", "polaris-kms": "old"})
 
-        view = self.terminal([(CHOOSER, "1\n"), (REVIEW, "a\n", external_upgrade), (REVIEW, "q\n")])
+        view = self.terminal([(CHOOSER, "1\n"), (REVIEW, "a\n", external_upgrade), (REVIEW, "d\n"), (REVIEW, "q\n")])
         self.assertIn("The plan changed.", view)
         self.assertIn("dnf upgrade -y polaris polaris-kms", view)
         self.no_changes()
@@ -633,6 +649,42 @@ class RoleInstaller(unittest.TestCase):
         self.assertNotIn("\r", view)
         self.assertNotIn("\x1b[K", view)
         self.assertIn("Installed Polaris", view)
+
+    def test_verified_player_glint_settles_and_keeps_typeahead(self):
+        self.env.update(TERM="xterm-256color", LC_ALL="C.UTF-8")
+        # Send Apply with the role, before inventory or the highlight can finish.
+        view = self.terminal([(CHOOSER, "2\na\n")], args=["--channel", "beta"], size=(80, 24))
+        role = "Play games from another PC"
+        self.assertIn(f"\x1b[1;36m{role}\x1b[0m\r\x1b[K\x1b[1m{role}\x1b[0m", view)
+        self.assertEqual(view.count("✦"), 1)
+        self.assertLess(view.index("Installed Nova beta"), view.index("✦"))
+        self.assertIn("✦\x1b[0m\r\x1b[32m✓\x1b[0m Nova installation verified", view)
+        self.assertIn("Open Nova: flatpak run --user " + APP + "beta --standalone", view)
+        log, = (self.case / "tmp").iterdir()
+        self.assertIn("Nova installation verified", log.read_text())
+        self.assertNotRegex(log.read_text(), r"[✦\x1b\r]|through sudo")
+
+    def test_verified_player_static_modes(self):
+        for args, env in [(["--plain"], {}), (["--reduced-motion"], {}), ([], {"REDUCE_MOTION": "1"}),
+                          ([], {"NO_COLOR": "1"}), ([], {"TERM": "dumb"})]:
+            with self.subTest(args=args, env=env):
+                self.env.update(TERM="xterm-256color", LC_ALL="C.UTF-8")
+                self.env.pop("REDUCE_MOTION", None)
+                self.env.pop("NO_COLOR", None)
+                self.env.update(env)
+                view = self.terminal([(CHOOSER, "2\na\n")], args=args)
+                self.assertIn("Nova installation verified", view)
+                self.assertIn("Open Nova:", view)
+                self.assertNotRegex(view, r"[✦\r]")
+                self.assertNotIn("\x1b[K", view)
+
+    def test_invalid_review_shows_reason_without_apply(self):
+        self.change(ostree=True, ostree_status=5)
+        view = self.terminal([(CHOOSER, "1\n"), ("Review [d", "q\n")])
+        self.assertIn("Deployment state is unknown", view)
+        self.assertNotIn("a = Apply", view)
+        self.assertNotIn("Nova installation verified", view)
+        self.no_changes()
 
 
 if __name__ == "__main__":
