@@ -104,6 +104,12 @@ one-command pipe, it asks what you want to do on this PC. Use Up and Down to
 move the highlight, then Enter to choose. Tab moves to the next action.
 Number and letter shortcuts also work.
 
+The interactive installer uses Polaris Aurora. A violet highlight and a
+`>` mark identify the current choice. Truecolor terminals use the Polaris
+palette, and 256-color terminals approximate it. Basic terminals use their
+own reverse-video highlight. `--plain` and `NO_COLOR` keep the text and
+keyboard choices in monochrome.
+
 | Role | What Apply changes | What to open afterwards |
 | --- | --- | --- |
 | Stream games from this PC | The signed `polaris` system package and the host options you select. An installed `polaris-kms` stays in step on upgrade. | On Bazzite with host setup selected, the installer starts Polaris and opens the local web console. On Fedora or Arch, startup before sign-in starts the service for you. For a basic installation, start Polaris in the desktop session. Approve the playing device in the console. |

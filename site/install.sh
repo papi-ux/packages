@@ -125,11 +125,28 @@ esc="$(printf '\033')"
 cr="$(printf '\r')"
 lf='
 '
-c_dim='' c_bold='' c_focus='' c_ok='' c_bad='' c_warn='' c_off=''
+c_dim='' c_bold='' c_focus='' c_heading='' c_mark='' c_key='' c_ok='' c_bad='' c_warn='' c_off=''
 review_bullet='-'
 mark_done='' mark_failed='' mark_skipped='' spinner='' bar='|' sep='-' arrow='->'
 if [ "$fancy" -eq 1 ]; then
-  c_dim="${esc}[2m" c_bold="${esc}[1m" c_focus="${esc}[1;36m" c_ok="${esc}[32m" c_bad="${esc}[31m" c_warn="${esc}[33m" c_off="${esc}[0m"
+  c_dim="${esc}[2m" c_bold="${esc}[1m" c_ok="${esc}[32m" c_bad="${esc}[31m" c_warn="${esc}[33m" c_off="${esc}[0m"
+  # Polaris Aurora: ice on void for headings, black on the violet accent
+  # for focus. Pair foreground and background on text so light terminals
+  # can use the same design. No changes to the terminal's palette.
+  case "${COLORTERM:-}:$TERM" in
+    truecolor:*|24bit:*|*:*-direct|*:xterm-kitty)
+      c_heading="${esc}[1;38;2;200;214;229;48;2;42;40;64m"
+      c_focus="${esc}[1;38;2;0;0;0;48;2;124;115;255m"
+      c_mark="${esc}[38;2;124;115;255m"
+      c_key="${esc}[38;2;164;166;241;48;2;42;40;64m" ;;
+    *:*-256color*)
+      c_heading="${esc}[1;38;5;253;48;5;236m"
+      c_focus="${esc}[1;38;5;16;48;5;99m"
+      c_mark="${esc}[38;5;99m"
+      c_key="${esc}[38;5;147;48;5;236m" ;;
+    *)
+      c_heading=$c_bold; c_focus="${esc}[1;7m"; c_mark="${esc}[35m"; c_key=$c_bold ;;
+  esac
   if [ "$utf8" -eq 1 ]; then
     mark_done='✓' mark_failed='✗' mark_skipped='–' bar='│' sep='·' arrow='→'
     review_bullet='•'
@@ -1583,7 +1600,7 @@ both_label="$both_action${role_separator}Polaris + Nova"
 ready_star='' ready_check='[ok] '
 if [ "$fancy" -eq 1 ] && [ "$utf8" -eq 1 ]; then
   ready_check="${c_ok}✓${c_off} "
-  if [ "$guided" -eq 1 ] && [ "$live" -eq 1 ]; then ready_star="${esc}[1;36m✦${c_off}"; fi
+  if [ "$guided" -eq 1 ] && [ "$live" -eq 1 ]; then ready_star="${c_mark}✦${c_off}"; fi
 fi
 
 verified_ready() {
@@ -3487,7 +3504,7 @@ short_review() {
 
 settle_review_heading() {
   if [ "$highlight" -eq 1 ]; then printf '\r%s[K' "$esc"; fi
-  printf '%s%s%s\n' "$c_bold" "$review_title" "$c_off"
+  printf '%s%s%s\n' "$c_heading" "$review_title" "$c_off"
 }
 
 # Keep words together and indent the continuation of a plan bullet.
@@ -3592,7 +3609,7 @@ paint_panel() {
     panel_clear="${esc}[K"
   fi
   if [ "$panel_kind" = review ]; then
-    panel_frame="$panel_frame$panel_clear$lf${c_bold}Choose an action$c_off$panel_clear$lf"
+    panel_frame="$panel_frame$panel_clear$lf${c_heading}Choose an action$c_off$panel_clear$lf"
   fi
   for panel_item do
     panel_key=${panel_item%%|*}
@@ -3605,6 +3622,11 @@ paint_panel() {
       panel_line="$c_focus> $panel_label$c_off"
     else
       panel_line="  $panel_label"
+      if [ "$panel_kind" = review ] && [ -n "$c_key" ]; then
+        case "$panel_item" in
+          'p|Use Polaris '*|'c|Use Nova '*) panel_line="  $c_key[$panel_key]$c_off  ${panel_item#*|}" ;;
+        esac
+      fi
     fi
     panel_frame="$panel_frame$panel_line$panel_clear$lf"
   done
@@ -3866,9 +3888,10 @@ role_option() {
 choose_role() {
   role_columns="$(term_columns)"
   say ''
-  say 'What do you want to do on this PC?'
+  printf '%sWhat do you want to do on this PC?%s\n' "$c_heading" "$c_off"
   if [ "$fancy" -eq 1 ] && [ "$utf8" -eq 1 ] && [ "$role_columns" -ge 40 ]; then
     # Static 25-column trace of the raised-hand figure in Polaris/polaris.png.
+    printf '%s' "$c_mark"
     printf '%s\n' '  ⢀⣴⣦
    ⠘⠁⢀⡀  ⠠         ⣀⣀⣤⣤⣀
   ⣀  ⢘⣷⡀        ⡀⢊⣉⣁⣀ ⠉⣿⡇
@@ -3880,6 +3903,7 @@ choose_role() {
 ⣰⡏ ⢿⣄⣀⣀ ⢿⡌⢿⣿⣿⣟⠿⢿⣿⣿⣿⣿⣿⢿⣿⣿⣆
 ⢿⣧⣀⣀⣈⣡⠤ ⠈⢿⣦⣌⠻⠿⣿⣷⣶⣿⣿⠿⢿⣷⣎⢻⣿
  ⠉⠉⠉⠁     ⠙⠻⠿⣷⣶⣾⡭⠔  ⠼⠿⠟⠸⠋'
+    printf '%s' "$c_off"
   else
     say 'Polaris raises a hand.'
   fi
@@ -3941,7 +3965,7 @@ interactive_review() {
       # Borrow only the time already spent reading package state. Typeahead
       # stays with the terminal, even when the next key is entered immediately.
       highlight=1
-      printf '%s%s%s' "${esc}[1;36m" "$review_title" "$c_off"
+      printf '%s%s%s' "$c_key" "$review_title" "$c_off"
     fi
     read_beta_offers
     valid=1
@@ -4192,7 +4216,7 @@ finish_actions() {
 
 banner='Polaris + Nova installer'
 if [ "$guided" -eq 0 ] && [ "$role" = host ]; then banner='Polaris installer'; fi
-printf '%s%s%s %s %s\n' "$c_bold" "$banner" "$c_off" "$sep" "${PRETTY_NAME:-$distro}"
+printf '%s%s%s %s %s\n' "$c_heading" "$banner" "$c_off" "$sep" "${PRETTY_NAME:-$distro}"
 if [ "$guided" -eq 0 ] || { [ -n "$host_reason" ] && [ -n "$nova_reason" ]; }; then system_details; fi
 [ "$dry_run" -eq 0 ] || say 'Dry run: nothing will be changed.'
 

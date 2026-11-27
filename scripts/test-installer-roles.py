@@ -399,7 +399,7 @@ class RoleInstaller(unittest.TestCase):
         self.assertIn("Let Polaris capture the monitor connected to this PC. You can enable it later.", view)
         self.assertIn("Enable KMS capture. Grant this user monitor access with a signed helper.", view)
         # The first review and its help both fit above the menu at 80x24.
-        self.assertRegex(view, r"(?:\x1b\[A\x1b\[K){10,}\n\x1b\[1;36mStream games from this PC")
+        self.assertRegex(view, r"(?:\x1b\[A\x1b\[K){10,}\n\x1b\[[0-9;]+mStream games from this PC")
         self.assertIn("Start Polaris before sign-in. Keep user services", view)
         self.assertNotIn("Already on", view)
         self.assertIn("Nothing was changed.", view)
@@ -591,7 +591,7 @@ else:
         view = self.terminal([("> [o]  Host options", "\n"), ("Space Toggle", "d\n"),
                               ("> [a]  Apply", "q\n")], args=["--role", "both"], size=(80, 24))
         # The chooser and its help are retired before the combined review is redrawn.
-        self.assertRegex(view, r"(?:\x1b\[A\x1b\[K){12,}\n\x1b\[1;36mDo both")
+        self.assertRegex(view, r"(?:\x1b\[A\x1b\[K){12,}\n\x1b\[[0-9;]+mDo both")
         self.no_changes()
 
     def test_host_review_preserves_details_and_wrapped_rows(self):
@@ -669,6 +669,26 @@ else:
                          "23889d780de29f095d73ec27c13dd756b9cfa5eb3852b76af856230c00ad22d1")
         self.assertNotIn("\x1b", plain)
         self.assertNotIn("\r", plain)
+
+    def test_aurora_colors_follow_terminal_capabilities(self):
+        self.change(public_documents=public_beta_documents(nova="v1.6.0-beta.3"))
+        for term, colorterm, focus, heading in (
+            ("xterm-256color", "truecolor", "1;38;2;0;0;0;48;2;124;115;255", "1;38;2;200;214;229;48;2;42;40;64"),
+            ("xterm-256color", "", "1;38;5;16;48;5;99", "1;38;5;253;48;5;236"),
+            ("xterm", "", "1;7", "1"),
+        ):
+            with self.subTest(term=term, colorterm=colorterm):
+                self.env.update(TERM=term, COLORTERM=colorterm, LC_ALL="C.UTF-8")
+                view = self.terminal([(REVIEW, "q\n")], args=["--role", "client"], size=(80, 24))
+                self.assertIn(f"\x1b[{focus}m> [a]  Apply\x1b[0m", view)
+                self.assertIn(f"\x1b[{heading}mChoose an action\x1b[0m", view)
+                self.assertIn("Use Nova Beta v1.6.0-beta.3", view)
+                self.assertNotIn("\x1b]", view)
+        self.env.update(TERM="xterm-256color", COLORTERM="truecolor", NO_COLOR="1")
+        view = self.terminal([(REVIEW, "q\n")], args=["--role", "client"], size=(80, 24))
+        self.assertNotIn("\x1b", view)
+        self.assertIn("[c]  Use Nova Beta v1.6.0-beta.3", view)
+        self.no_changes()
 
     def test_mascot_in_opening_role_frame(self):
         self.env.update(TERM="xterm-256color", LC_ALL="en_US.UTF-8")
@@ -1335,7 +1355,8 @@ else:
         # Send Apply with the role, before inventory or the highlight can finish.
         view = self.terminal([(CHOOSER, "2\na\n")], args=["--channel", "beta"], size=(80, 24))
         role = "Play games from another PC"
-        self.assertIn(f"\x1b[1;36m{role}\x1b[0m\r\x1b[K\x1b[1m{role}\x1b[0m", view)
+        self.assertIn(f"\x1b[38;5;147;48;5;236m{role}\x1b[0m\r\x1b[K"
+                      f"\x1b[1;38;5;253;48;5;236m{role}\x1b[0m", view)
         self.assertEqual(view.count("✦"), 1)
         self.assertLess(view.index("Installed Nova beta"), view.index("✦"))
         self.assertIn("✦\x1b[0m\r\x1b[32m✓\x1b[0m Nova installation verified", view)
