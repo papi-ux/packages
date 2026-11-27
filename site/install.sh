@@ -1682,6 +1682,10 @@ except (OSError, ValueError, RuntimeError, KeyError) as error:
     sys.exit(f"Polaris setup could not finish. {error}")
 POLARIS_FINISH
   if [ "$1" = after-reboot ]; then installer_restart_pending=1; fi
+  # A combined install reports the verified host immediately and saves its
+  # one glint for the verified player at the end.
+  host_star="$ready_star"
+  if has_client; then host_star=''; fi
   if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
     desktop_uid="$(id -u -- "$SUDO_USER")" || die 'Could not find the desktop user.'
     # A user-owned copy can also become the next-login helper.
@@ -1692,9 +1696,9 @@ POLARIS_FINISH
       trap '\''rm -f -- "$program"'\'' EXIT
       cat > "$program"
       python3 -I "$program" "$@"
-    ' sh "$1" "${2:-}" "$guided" "" "$ready_star" "$ready_check" < "$finish_program"
+    ' sh "$1" "${2:-}" "$guided" "" "$host_star" "$ready_check" < "$finish_program"
   else
-    python3 -I "$finish_program" "$1" "${2:-}" "$guided" "$log_file" "$ready_star" "$ready_check"
+    python3 -I "$finish_program" "$1" "${2:-}" "$guided" "$log_file" "$host_star" "$ready_check"
   fi
 }
 

@@ -678,6 +678,27 @@ class RoleInstaller(unittest.TestCase):
                 self.assertNotRegex(view, r"[✦\r]")
                 self.assertNotIn("\x1b[K", view)
 
+    def test_combined_role_glints_once_on_final_success(self):
+        # The Python completion suite verifies the listener. Exercise its CLI
+        # boundary here so the combined shell flow can finish both products.
+        self.env.update(TERM="xterm-256color", LC_ALL="C.UTF-8")
+        self.change(ostree=True, packages={"polaris": "1.5-1", "unrelated": "7"})
+        python = self.bin / "python3"
+        python.unlink()
+        python.write_text(f"""#!{sys.executable}
+import os, sys
+if len(sys.argv) > 2 and sys.argv[2].endswith('/finish-host.py'):
+    star, check = sys.argv[-2:]
+    print(star + check + 'Polaris console ready')
+else:
+    os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
+""")
+        python.chmod(0o755)
+        view = self.terminal([(CHOOSER, "3\na\n")], size=(80, 24))
+        self.assertLess(view.index("Polaris console ready"), view.index("✦"))
+        self.assertLess(view.index("✦"), view.index("Nova installation verified"))
+        self.assertEqual(view.count("✦"), 1)
+
     def test_invalid_review_shows_reason_without_apply(self):
         self.change(ostree=True, ostree_status=5)
         view = self.terminal([(CHOOSER, "1\n"), ("Review [d", "q\n")])
