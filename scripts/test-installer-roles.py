@@ -210,8 +210,8 @@ class RoleInstaller(unittest.TestCase):
         self.assertIn("[x] Capture the host display (KMS)", view)
         self.assertIn("[x] Start Polaris before sign-in", view)
         self.assertIn("Enter = Apply.", view)
-        self.assertIn("Enable KMS capture. Grant this account monitor access with a signed helper.", view)
-        self.assertIn("Start Polaris before sign-in. Keep account services", view)
+        self.assertIn("Enable KMS capture. Grant this user monitor access with a signed helper.", view)
+        self.assertIn("Start Polaris before sign-in. Keep user services", view)
         self.assertIn("Nothing was changed.", view)
         self.no_changes()
 
@@ -229,10 +229,10 @@ class RoleInstaller(unittest.TestCase):
         self.assertIn("[x] Capture the host display (KMS)", view)
         self.assertIn("[x] Start Polaris before sign-in", view)
         self.assertIn("Let Polaris capture the monitor connected to this PC. You can enable it later.", view)
-        self.assertIn("Enable KMS capture. Grant this account monitor access with a signed helper.", view)
+        self.assertIn("Enable KMS capture. Grant this user monitor access with a signed helper.", view)
         # The first review and its help both fit above the menu at 80x24.
         self.assertRegex(view, r"(?:\x1b\[A\x1b\[K){10,}\n\x1b\[1;36mStream games from this PC")
-        self.assertIn("Start Polaris before sign-in. Keep account services", view)
+        self.assertIn("Start Polaris before sign-in. Keep user services", view)
         self.assertNotIn("Already on", view)
         self.assertIn("Nothing was changed.", view)
         self.assertNotIn("\x1b[?1049h", view)
@@ -247,7 +247,7 @@ class RoleInstaller(unittest.TestCase):
         ], args=["--plain"])
         self.assertIn("[x] Start Polaris before sign-in", view)
         self.assertIn("[x] Capture the host display (KMS)", view)
-        self.assertNotIn("Start Polaris before sign-in. Keep account services", view)
+        self.assertNotIn("Start Polaris before sign-in. Keep user services", view)
         self.assertIn("Nova installation verified", view)
         self.assertEqual([], self.records("privilege"))
 
@@ -258,7 +258,7 @@ class RoleInstaller(unittest.TestCase):
         self.assertIn("[ ] Capture the host display (KMS)  - Waiting for sign-in", view)
         self.assertIn("[ ] Start Polaris before sign-in  - Already on", view)
         self.assertNotIn("Enable KMS capture.", view)
-        self.assertNotIn("Start Polaris before sign-in. Keep account services", view)
+        self.assertNotIn("Start Polaris before sign-in. Keep user services", view)
         self.no_changes()
 
     def waiting_kms_job(self):

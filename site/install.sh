@@ -1568,10 +1568,10 @@ POLARIS_OPTION_STATUS
 
 host_options_summary() {
   if [ "$enable_kms" -eq 1 ]; then
-    say "  ${1:-}Enable KMS capture. Grant this account monitor access with a signed helper."
+    say "  ${1:-}Enable KMS capture. Grant this user monitor access with a signed helper."
   fi
   if [ "$enable_headless" -eq 1 ]; then
-    say "  ${1:-}Start Polaris before sign-in. Keep account services running after sign-out."
+    say "  ${1:-}Start Polaris before sign-in. Keep user services running after sign-out."
   fi
 }
 
