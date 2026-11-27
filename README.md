@@ -100,13 +100,14 @@ signing rather than trusting the exit code.
 ### Choose what this PC does
 
 Run the installer as your desktop user. At a terminal, including with the
-one-command pipe, it asks what you want to do on this PC. Use the arrow keys
-and Enter to choose a role. Number shortcuts also work.
+one-command pipe, it asks what you want to do on this PC. Use Up and Down to
+move the highlight, then Enter to choose. Tab moves to the next action.
+Number and letter shortcuts also work.
 
 | Role | What Apply changes | What to open afterwards |
 | --- | --- | --- |
 | Stream games from this PC | The signed `polaris` system package and the host options you select. An installed `polaris-kms` stays in step on upgrade. | On Bazzite with host setup selected, the installer starts Polaris and opens the local web console. On Fedora or Arch, startup before sign-in starts the service for you. For a basic installation, start Polaris in the desktop session. Approve the playing device in the console. |
-| Play games from another PC | The desktop user's signed Nova Stable or Beta Flatpak and KDE 6.10 runtime. | Run the displayed `flatpak run --user … --standalone` command and choose the streaming PC in Nova. |
+| Play games from another PC | The desktop user's signed Nova Stable or Beta Flatpak and KDE 6.10 runtime. | Select **Open Nova** on this desktop and choose the streaming PC in the channel you installed. The completion also gives the launch command. |
 | Do both | The reviewed host operation followed by the reviewed player operation. | The Polaris console manages the host. Nova opens the player. |
 
 The review repeats your choice and shows what will change, who it affects, and
@@ -117,7 +118,9 @@ Select **Apply** and press Enter, or use `a`.
 
 On **Stream games from this PC** or **Do both**, select **Host options**.
 Toggle either choice with Enter or Space, then choose **Done** to review it.
-An unchecked choice preserves the existing setting.
+The checkmarks show what this run will apply. The status alongside an option
+describes the current host setup when the installer can verify it.
+**Back without edits** discards the changes in this menu.
 
 | Host option | What Apply does |
 | --- | --- |
@@ -194,8 +197,10 @@ reviewed user ref and keeps its data, other branches, runtimes and remotes.
 A failed second operation leaves the first operation in place.
 
 A user-service status or a Flatpak process listing is reported when available.
-The installer launches neither interface and never attempts pairing. Logs can
-be found at the printed private path. To exercise the shipped script locally
+After a successful guided desktop install, the finish menu offers the available
+host console or Nova player. Choose an action and press Enter, or select **Done**
+to stay in the terminal. Pairing happens in the app. The private log path and
+manual launch instructions stay in the terminal history. To exercise the shipped script locally
 with command fixtures and a private PTY, run
 `bash scripts/test-guided-installer.sh --roles-only`. Add `--output DIR` to
 retain transcripts, inputs, command records and exit codes in a new directory.

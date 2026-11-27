@@ -198,6 +198,25 @@ class RoleInstaller(unittest.TestCase):
         self.assertIn("Nothing was changed.", view)
         self.no_changes()
 
+    def test_piped_inline_checkboxes_keep_one_panel_and_both_choices(self):
+        self.env.update(TERM="xterm-256color", LC_ALL="C.UTF-8")
+        pipe = [INSTALL_SH, "-c", '/bin/cat "$1" | "$2"', "installer", str(SOURCE), INSTALL_SH]
+        down = "\x1b[B"
+        view = self.terminal([(CHOOSER, "\n\n " + down + " " + down + "\nq\n")],
+                             argv=pipe, size=(80, 24))
+        self.assertEqual(view.count("\nHost options\n"), 1)
+        # At the bottom row a newline before a checkbox repaint would scroll the menu.
+        footer = r"Space Toggle   Enter Select(?:\x1b\[K)?"
+        self.assertRegex(view, footer + r"\r\x1b\[\d+A")
+        self.assertNotRegex(view, footer + r"\n\r\x1b\[\d+A")
+        self.assertIn("[x] Capture the host display (KMS)", view)
+        self.assertIn("[x] Start Polaris before sign-in", view)
+        self.assertIn("Enable KMS capture. Install the signed helper", view)
+        self.assertIn("Start Polaris before sign-in. Keep account services", view)
+        self.assertIn("Nothing was changed.", view)
+        self.assertNotIn("\x1b[?1049h", view)
+        self.no_changes()
+
     def test_host_options_discard_and_switch_to_player(self):
         opts = "Host options [Enter ="
         view = self.terminal([
@@ -271,7 +290,7 @@ else:
 
     def test_mascot_in_opening_role_frame(self):
         self.env.update(TERM="xterm-256color", LC_ALL="en_US.UTF-8")
-        self.assert_mascot_trace(self.mascot_frame())
+        self.assert_mascot_trace(self.mascot_frame(prompt="Choose a role   ↑/↓ Move   Enter Select"))
 
     def test_mascot_plain_role_frames(self):
         for args, env in [(["--plain"], {}), (["--no-color"], {}), ([], {"NO_COLOR": "1"}),

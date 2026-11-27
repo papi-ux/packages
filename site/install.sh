@@ -2427,22 +2427,91 @@ menu_key() {
   [ -n "$key" ]
 }
 
+# Only move the cursor over rows we drew ourselves and know did not wrap.
+panel_fits() {
+  [ "$live" -eq 1 ] || return 1
+  panel_size="$(stty size <&5 2>/dev/null)" || return 1
+  panel_height=${panel_size% *}
+  panel_width=${panel_size#* }
+  case "$panel_height:$panel_width" in *[!0-9:]*|:*|*:) return 1 ;; esac
+  [ "$panel_height" -ge $(($# + 2)) ] && [ "$panel_width" -ge 48 ] || return 1
+  for panel_item do
+    panel_label=${panel_item#*|}
+    [ $((${#panel_label} + 4)) -lt "$panel_width" ] || return 1
+  done
+}
+
+# Leave the cursor on the footer while changing a checkbox. A newline at the
+# bottom of the screen would scroll every option one row above the player.
+paint_panel() {
+  panel_up=$1
+  shift
+  panel_frame=''
+  panel_clear=''
+  if [ "$panel_up" -gt 0 ]; then
+    panel_frame="$cr${esc}[${panel_up}A"
+    panel_clear="${esc}[K"
+  fi
+  for panel_item do
+    panel_label=${panel_item#*|}
+    if [ "${panel_item%%|*}" = "$active" ]; then
+      panel_line="${esc}[1;36m> $panel_label$c_off"
+    else
+      panel_line="  $panel_label"
+    fi
+    panel_frame="$panel_frame$panel_line$panel_clear$lf"
+  done
+  printf '%s%s%s' "$panel_frame" "$panel_hint" "$panel_clear"
+}
+
+panel_shortcut() {
+  if [ -n "$typed" ]; then printf '\r%s[KShortcut  %.18s   Enter Select' "$esc" "$typed"
+  else printf '\r%s[K%s' "$esc" "$panel_hint"; fi
+}
+
+# Retire just these controls before the next step. Previous results stay in
+# scrollback and only the current menu shows a highlighted row.
+close_panel() {
+  panel_clear="$cr${esc}[$#A"
+  for panel_item do panel_clear="$panel_clear${esc}[K${esc}[B"; done
+  printf '%s%s[K%s[%dA' "$panel_clear" "$esc" "$esc" "$#"
+}
+
+# Same choices and return value as answer. The plain prompt also works when
+# stdin contains the installer itself or cursor addressing is unavailable.
+panel_previous=0
+panel_kind=actions
+action_answer() {
+  panel_requested=1
+  if answer "$@"; then panel_result=0; else panel_result=1; fi
+  panel_requested=0
+  return "$panel_result"
+}
+
 # The arguments after the initial selection are key|label pairs in tab order.
 # Keep letter/number shortcuts line-based so pasted input stays with its menu.
 answer() {
   prompt=$1
   initial=$2
   shift 2
+  lf='
+'
+  panel_active=0
+  choice=''
   choice_tty="$(stty -g <&5 2>/dev/null)" || choice_tty=''
   if [ -z "$choice_tty" ] || ! command -v dd >/dev/null 2>&1 ||
       ! stty -icanon -echo min 1 time 0 <&5 2>/dev/null; then
     restore_choice_tty
+    [ "$panel_previous" -eq 0 ] || printf '\n'
+    panel_previous=0
+    if [ "${panel_requested:-0}" -eq 1 ]; then
+      for item do printf '  %s\n' "${item#*|}"; done
+    fi
     printf '%s ' "$prompt"
     IFS= read -r choice <&5 || return 1
     choice=${choice:-$initial}
     return 0
   fi
-  printf '%s ' "$prompt"
   cursor=1
   position=0
   for item do
@@ -2451,20 +2520,40 @@ answer() {
   done
   active="$initial"
   typed=''
+  move_keys='Up/Down'
+  [ "$utf8" -eq 0 ] || move_keys='↑/↓'
+  case "$panel_kind" in
+    role) panel_hint="Choose a role   $move_keys Move   Enter Select" ;;
+    checkboxes) panel_hint="$move_keys Move   Space Toggle   Enter Select" ;;
+    *) panel_hint="$move_keys Move   Enter Select" ;;
+  esac
+  if [ "${panel_requested:-0}" -eq 1 ] && panel_fits "$@"; then
+    panel_active=1
+    if [ "$panel_previous" -eq "$#" ] &&
+        [ "${panel_last_size:-}" = "$panel_size" ]; then
+      paint_panel "$panel_previous" "$@"
+    else
+      [ "$panel_previous" -eq 0 ] || printf '\n'
+      paint_panel 0 "$@"
+    fi
+    panel_last_size=$panel_size
+  else
+    printf '%s ' "$prompt"
+  fi
+  panel_previous=0
   menu_eof="$(printf '\004')" menu_erase="$(printf '\177')" menu_bs="$(printf '\010')" menu_tab="$(printf '\t')"
   selection_drawn=0
-  lf='
-'
   while menu_key; do
     case "$key" in
       "$lf"|"$cr") choice=${typed:-$active}; break ;;
-      ' ') if [ -z "$typed" ] && { [ "$active" = k ] || [ "$active" = s ]; }; then
-          choice=$active; break
-        fi
+      ' ') case "$panel_kind:$active:$typed" in checkboxes:k:|checkboxes:s:) choice=$active; break ;; esac
         continue ;;
       "$menu_eof") restore_choice_tty; printf '\n'; return 1 ;;
       "$menu_erase"|"$menu_bs")
-        if [ -n "$typed" ]; then typed=${typed%?}; printf '\b \b'; fi
+        if [ -n "$typed" ]; then
+          typed=${typed%?}
+          if [ "$panel_active" -eq 1 ]; then panel_shortcut; else printf '\b \b'; fi
+        fi
         continue ;;
       "$esc")
         # A lone Escape must not block waiting for a terminal escape sequence.
@@ -2476,7 +2565,10 @@ answer() {
         stty min 1 time 0 <&5
         case "$direction" in A) cursor=$((cursor - 1)) ;; B) cursor=$((cursor + 1)) ;; *) continue ;; esac ;;
       "$menu_tab") cursor=$((cursor + 1)) ;;
-      [a-zA-Z0-9]) typed="$typed$key"; printf '%s' "$key"; continue ;;
+      [a-zA-Z0-9])
+        typed="$typed$key"
+        if [ "$panel_active" -eq 1 ]; then panel_shortcut; else printf '%s' "$key"; fi
+        continue ;;
       *) continue ;;
     esac
     if [ "$cursor" -lt 1 ]; then cursor=$#; elif [ "$cursor" -gt "$#" ]; then cursor=1; fi
@@ -2486,6 +2578,17 @@ answer() {
       if [ "$cursor" -eq "$position" ]; then
         active=${item%%|*}
         typed=''
+        if [ "$panel_active" -eq 1 ]; then
+          if panel_fits "$@"; then
+            if [ "$panel_size" = "$panel_last_size" ]; then paint_panel "$#" "$@"
+            else printf '\n'; paint_panel 0 "$@"; fi
+            panel_last_size=$panel_size
+            break
+          fi
+          # Rows may have reflowed. Leave the old frame in scrollback.
+          panel_active=0
+          printf '\n%s ' "$prompt"
+        fi
         if [ "$selection_drawn" -eq 1 ]; then printf '\r%s[K' "$esc"
         else printf '\n'; fi
         label=${item#*|}
@@ -2498,45 +2601,61 @@ answer() {
     done
   done
   restore_choice_tty
-  printf '\n'
-  [ -n "${key:-}" ]
+  if [ "$panel_active" -eq 1 ] && [ "$panel_kind" = checkboxes ]; then
+    case "$choice" in 1|2|k|K|s|S) panel_previous=$#; return 0 ;; esac
+  fi
+  if [ "$panel_active" -eq 1 ] && panel_fits "$@" && [ "$panel_last_size" = "$panel_size" ]; then
+    close_panel "$@"
+  else
+    printf '\n'
+  fi
+  [ -n "$choice" ]
 }
 
 host_options() {
   kms_choice=$enable_kms
   boot_choice=$enable_headless
+  kms_status=''
+  boot_status=''
   focus=k
+  panel_kind=checkboxes
+  say ''
+  say 'Host options'
+  say 'Check the options to apply on this run. Unchecked items keep their settings.'
+  say 'KMS installs a signed helper and grants this account direct display capture.'
+  say 'Starting before sign-in keeps account services running after sign-out.'
+  [ "$run_setup" -eq 1 ] || say 'Selecting either option also includes host input setup.'
+  if [ "$manager" = rpm-ostree ]; then
+    say 'On image-based hosts, KMS needs a newer host package than the original Polaris 1.5.0.'
+  fi
   while :; do
-    say ''
-    say 'Host options'
-    say 'Choose what to enable for this account. Unchecked items keep their current settings.'
     kms_mark=' '; boot_mark=' '
     [ "$kms_choice" -eq 0 ] || kms_mark=x
     [ "$boot_choice" -eq 0 ] || boot_mark=x
-    say "  1  [$kms_mark] Capture the host display (KMS)"
-    say '         Install a signed helper and grant this account direct display capture.'
-    say "  2  [$boot_mark] Start Polaris before sign-in"
-    say '         Start at boot and keep account services running after sign-out.'
-    say '  3      Done'
-    [ "$run_setup" -eq 1 ] || say 'Selecting either option also includes host input setup.'
-    if [ "$manager" = rpm-ostree ]; then
-      say 'On image-based hosts, KMS needs a newer host package than the original Polaris 1.5.0.'
+    kms_label="[$kms_mark] Capture the host display (KMS)${kms_status:+  $sep $kms_status}"
+    boot_label="[$boot_mark] Start Polaris before sign-in${boot_status:+  $sep $boot_status}"
+    set -- "k|$kms_label" "s|$boot_label" 'd|Done' 'b|Back without edits' 'q|Quit'
+    if ! panel_fits "$@"; then
+      [ "$panel_previous" -eq 0 ] || printf '\n'
+      panel_previous=0
+      say "  1  $kms_label"
+      say "  2  $boot_label"
+      say '  3  Done'
+      say 'Up/Down to choose. Enter or Space toggles an option. Done returns to review.'
     fi
-    say 'Up/Down to choose. Enter or Space toggles an option. Done returns to review.'
     case "$focus" in k) focus_label='KMS capture' ;; s) focus_label='startup before sign-in' ;; d) focus_label=Done ;; esac
-    answer "Host options [Enter = $focus_label, 1/2/3, b = back, q = quit]:" "$focus" \
-      "k|[$kms_mark] Capture the host display (KMS)" "s|[$boot_mark] Start Polaris before sign-in" \
-      'd|Done' 'b|Back without edits' 'q|Quit' || cancel
+    action_answer "Host options [Enter = $focus_label, 1/2/3, b = back, q = quit]:" "$focus" "$@" || cancel
     case "$choice" in
       1|k|K) kms_choice=$((1 - kms_choice)); focus=k ;;
       2|s|S) boot_choice=$((1 - boot_choice)); focus=s ;;
       3|d|D|done) enable_kms=$kms_choice; enable_headless=$boot_choice
         if host_options_selected; then run_setup=1; fi
-        review_focus=a; return ;;
-      b|B|back) return ;;
+        review_focus=a; break ;;
+      b|B|back) break ;;
       q|Q|quit) cancel ;;
     esac
   done
+  panel_kind=actions
 }
 
 role_option() {
@@ -2577,20 +2696,30 @@ choose_role() {
   fi
   while :; do
     say ''
-    role_option 1 "$host_action" Polaris "$host_reason"
-    [ -z "$host_reason" ] || note "$host_reason"
-    role_option 2 "$play_action" Nova "$nova_reason"
-    [ -z "$nova_reason" ] || note "$nova_reason"
     why="${host_reason}${nova_reason}"
-    role_option 3 "$both_action" 'Polaris + Nova' "$why"
-    say 'Up/Down to select.'
     role_prompt="Choose a role [1/2/3, Enter = $role, q = quit]:"
     if [ "$role_columns" -le "${#role_prompt}" ]; then
-      say "Enter = $role, q = quit"
       role_prompt='Choose a role [1/2/3]:'
     fi
     case "$role" in host) initial_role=1 ;; client) initial_role=2 ;; both) initial_role=3 ;; esac
-    answer "$role_prompt" "$initial_role" "1|$host_action" "2|$play_action" "3|$both_action" 'q|Quit' || cancel
+    set -- "1| 1  $host_label${host_reason:+ (unavailable)}" "2| 2  $play_label${nova_reason:+ (unavailable)}" \
+      "3| 3  $both_label${why:+ (unavailable)}" 'q|Quit'
+    if [ "$utf8" -eq 1 ] && panel_fits "$@"; then
+      [ -z "$host_reason" ] || note "$host_reason"
+      [ -z "$nova_reason" ] || note "$nova_reason"
+      panel_kind=role
+      action_answer "$role_prompt" "$initial_role" "$@" || cancel
+      panel_kind=actions
+    else
+      role_option 1 "$host_action" Polaris "$host_reason"
+      [ -z "$host_reason" ] || note "$host_reason"
+      role_option 2 "$play_action" Nova "$nova_reason"
+      [ -z "$nova_reason" ] || note "$nova_reason"
+      role_option 3 "$both_action" 'Polaris + Nova' "$why"
+      say 'Up/Down to select.'
+      if [ "$role_prompt" = 'Choose a role [1/2/3]:' ]; then say "Enter = $role, q = quit"; fi
+      answer "$role_prompt" "$initial_role" "$@" || cancel
+    fi
     case "$choice" in
       1|host) role=host ;; 2|client) role=client ;; 3|both) role=both ;;
       q|Q|quit) cancel ;; '') ;; *) continue ;;
@@ -2646,9 +2775,9 @@ interactive_review() {
     else review_focus=''; fi
     if [ "$review_focus" != a ]; then review_focus=$default_focus; fi
     case "$review_focus" in o) enter_label='Host options' ;; a) enter_label=Apply ;; *) enter_label=Details ;; esac
-    say "Up/Down to select. Enter = $enter_label."
+    if ! panel_fits "$@" 'q|Quit'; then say "Up/Down to select. Enter = $enter_label."; fi
     while :; do
-      answer "Review [$options]:" "$review_focus" "$@" 'q|Quit' || cancel
+      action_answer "Review [$options]:" "$review_focus" "$@" 'q|Quit' || cancel
       case "$choice" in
         a|A|apply|Apply)
           [ "$valid" -eq 1 ] || continue
