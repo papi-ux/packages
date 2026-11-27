@@ -1389,6 +1389,179 @@ verified_ready() {
   log_line "$1"
 }
 
+# An offer is disposable. Call again before Apply and compare the entire identity.
+# Only this optional lookup needs Python on a mutable host or a player PC.
+published_beta() {
+  python3 -I -B - "$1" "${2:-}" "$BASE_URL" "$NOVA_FEED" "$NOVA_APP" 2>/dev/null <<'PY' || :
+import json
+import re
+import signal
+import subprocess
+import sys
+
+product, suffix, host_repo, nova_feed, app = sys.argv[1:]
+api = "https://api.github.com/repos/papi-ux/" + product
+releases = "https://github.com/papi-ux/" + product + "/releases"
+number = r"(0|[1-9][0-9]*)"
+tag_pattern = re.compile(r"v" + r"\.".join([number] * 3) + r"(?:-(beta|rc)\." + number + r")?")
+digest = re.compile(r"[0-9a-f]{64}")
+BETA, RC, STABLE = range(3)
+
+
+def require(condition):
+    if not condition:
+        raise ValueError("unverified publication")
+
+
+def timed_out(signum, frame):
+    raise TimeoutError
+
+
+def get(url, limit):
+    # No curlrc, redirect or retry. Check HTTP 200 even for a parseable 3xx body.
+    # The read limit also applies after decompression and to chunked responses.
+    argv = ["curl", "--disable", "--silent", "--fail", "--proto", "=https", "--compressed",
+            "--connect-timeout", "1.5", "--max-time", "2.5", "--max-filesize", str(limit),
+            "--header", "Cache-Control: no-cache", "--write-out", r"\n%{http_code}", url]
+    with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE) as proc:
+        try:
+            data = proc.stdout.read(limit + 5)
+            require(len(data) <= limit + 4 and data.endswith(b"\n200") and proc.wait() == 0)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+    return data[:-4]
+
+
+def unique_fields(pairs):
+    result = dict(pairs)
+    require(len(result) == len(pairs))
+    return result
+
+
+def document(url, limit):
+    return json.loads(get(url, limit), object_pairs_hook=unique_fields)
+
+
+def line(url):
+    value, = get(url, 256).decode("ascii").splitlines()
+    return value
+
+
+def version(tag):
+    match = tag_pattern.fullmatch(tag) if isinstance(tag, str) and len(tag) <= 128 else None
+    if match:
+        major, minor, patch, channel, iteration = match.groups()
+        return (int(major), int(minor), int(patch), {None: STABLE, "rc": RC, "beta": BETA}[channel],
+                int(iteration or 0))
+
+
+def public_release(stable_tag):
+    stable = version(stable_tag)
+    require(stable and stable[3] == STABLE)
+    # The complete matching-ref index is small. A tag can rule out an offer
+    # cheaply, but only a published Release can establish one.
+    refs = document(api + "/git/matching-refs/tags/v", 512 * 1024)
+    require(isinstance(refs, list))
+    versions = {}
+    for entry in refs:
+        ref = entry["ref"]
+        require(ref.startswith("refs/tags/v"))
+        tag = ref[len("refs/tags/"):]
+        key = version(tag)
+        if key and key >= stable:
+            versions[tag] = key
+    require(stable_tag in versions and any(key[3] == BETA for key in versions.values()))
+    highest = max(versions, key=versions.get)
+    highest_stable = max((tag for tag in versions if versions[tag][3] == STABLE), key=versions.get)
+
+    # GitHub's release order need not be semantic order. Until both numeric
+    # maxima are accounted for, keep looking or establish the end of the list.
+    # A tag may have been pushed without publishing its draft.
+    published = {}
+    for page in range(1, 6):
+        url = api + "/releases?per_page=20" + ("&page=" + str(page) if page > 1 else "")
+        rows = document(url, 2 * 1024 * 1024)
+        require(isinstance(rows, list) and len(rows) <= 20)
+        for row in rows:
+            tag = row["tag_name"]
+            key = version(tag)
+            if not key or key < stable or row["draft"] is True:
+                continue
+            require(tag in versions and tag not in published)
+            require(row["draft"] is False and row["prerelease"] is (key[3] != STABLE)
+                    and row["html_url"] == releases + "/tag/" + tag
+                    and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z", row["published_at"]))
+            published[tag] = row
+        if len(rows) < 20 or (highest in published and highest_stable in published):
+            break
+    else:
+        raise ValueError("incomplete release index")
+    require(stable_tag in published and not any(versions[t][3] == STABLE and t != stable_tag for t in published))
+    tag = max(published, key=versions.get)
+    require(versions[tag][3] == BETA)
+    return published[tag]
+
+
+def polaris_offer():
+    release = public_release(line(host_repo + "/PUBLISHED_TAG"))
+    tag = release["tag_name"]
+    packages = ["Polaris-" + suffix, "Polaris-kms-" + suffix]
+    names = packages + ([name + ".sig" for name in packages] if suffix.endswith(".zst") else [])
+    require(isinstance(release["assets"], list))
+    hashes = []
+    for name in names:
+        asset, = [item for item in release["assets"] if item["name"] == name]
+        require(asset["state"] == "uploaded" and type(asset["size"]) is int and asset["size"] > 0
+                and asset["browser_download_url"] == releases + "/download/" + tag + "/" + name
+                and re.fullmatch(r"sha256:[0-9a-f]{64}", asset["digest"]))
+        hashes.append(asset["digest"][7:])
+    if len(names) == 2:
+        hashes.extend(["-", "-"])
+    return "|".join([tag] + hashes)
+
+
+def manifest(channel, kind):
+    feed = document(nova_feed + "/" + channel + ".json", 8192)
+    key = version(feed["version"])
+    require(key and key[3] == kind and feed["appId"] == app and feed["arch"] == "x86_64"
+            and feed["channel"] == channel and digest.fullmatch(feed["commit"]))
+    return feed
+
+
+def nova_offer():
+    beta = manifest("beta", BETA)
+    stable = manifest("stable", STABLE)
+    require(version(beta["version"]) > version(stable["version"]) and beta["commit"] != stable["commit"])
+    require(public_release(stable["version"])["tag_name"] == beta["version"])
+    ref = nova_feed + "/repo/refs/heads/app/" + app + "/x86_64/"
+    for feed in (beta, stable):
+        require(line(ref + feed["channel"]) == feed["commit"])
+    return beta["version"] + "|" + beta["commit"]
+
+
+signal.signal(signal.SIGALRM, timed_out)
+signal.alarm(4)
+try:
+    print(polaris_offer() if product == "polaris" else nova_offer())
+except (ValueError, TypeError, KeyError, AttributeError, OSError, RecursionError):
+    pass
+PY
+}
+
+published_host_beta() {
+  [ "$operation" = install ] && [ -z "$host_reason" ] && [ "$arch" = x86_64 ] || return 0
+  case "$manager:$VERSION_ID" in
+    dnf:44|dnf:45|rpm-ostree:44|rpm-ostree:45) published_beta polaris "fedora$VERSION_ID-x86_64.rpm" ;;
+    pacman:*) published_beta polaris 'arch-x86_64.pkg.tar.zst' ;;
+  esac
+}
+
+published_nova_beta() {
+  [ "$operation" = install ] && [ -z "$nova_reason" ] && [ "$arch" = x86_64 ] || return 0
+  published_beta nova
+}
+
 has_host() { [ "$role" = host ] || [ "$role" = both ]; }
 has_client() { [ "$role" = client ] || [ "$role" = both ]; }
 
