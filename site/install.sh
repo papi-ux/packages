@@ -1367,10 +1367,20 @@ record_host_beta_layer() {
   fi
 }
 
-verify_beta_rpm_headers() {
-  # DNF skips an already installed equal NEVRA. A local rebuild of the same
-  # version is ambiguous, so refuse before the native transaction on a retry.
+verify_installed_beta_contents() {
+  # An equal-version local rebuild is ambiguous. DNF may skip it and pacman
+  # may reinstall it. Check the signed identity on both managers on a retry.
+  if [ "$manager" = pacman ]; then
+    pacman_db=$(pacman-conf DBPath) || die 'Could not read the pacman database location.'
+  fi
   while read -r name version machine header; do
+    if [ "$manager" = pacman ]; then
+      [ "$version" = "$beta_version" ] || continue
+      archived=$(sha256sum < "$key_root/$name.mtree") &&
+        installed=$(sha256sum < "${pacman_db%/}/local/$name-$version/mtree") &&
+        [ "$archived" = "$installed" ] || die "The installed $name file manifest differs from the signed release."
+      continue
+    fi
     [ "$version" = "0:$beta_version" ] || continue
     case "$name" in polaris) expected=$beta_host_header ;; polaris-kms) expected=$beta_kms_header ;; esac
     [ "$header" = "$expected" ] || die "Installed $name $version has different package contents. Review it before replacing it."
@@ -1415,7 +1425,7 @@ install_host_beta() {
   if [ "$dry_run" -eq 0 ]; then
     read_beta_inventory
     [ "$reviewed_inventory" = "$beta_inventory" ] || die 'The installed Polaris packages changed during verification. Review the installer again.'
-    [ "$manager" = pacman ] || verify_beta_rpm_headers
+    verify_installed_beta_contents
   fi
   if [ "$manager" = dnf ]; then
     configure_fedora_repo
@@ -1432,25 +1442,18 @@ install_host_beta() {
     if [ "$dry_run" -eq 0 ]; then
       read_beta_inventory
       [ "$beta_want_kms" -eq 0 ] || [ "$#" -eq 2 ] || die 'The full upgrade changed the installed KMS helper. Review the installer again.'
+      verify_installed_beta_contents
     fi
     # Reuse the machine's complete configuration and strengthen its local
     # file policy for this invocation, including on systems that set Never.
     beta_conf="$key_root/pacman-beta.conf"
     [ "$dry_run" -eq 1 ] || printf '%s\n' '[options]' 'Include = /etc/pacman.conf' '[options]' 'LocalFileSigLevel = Required TrustedOnly' > "$beta_conf"
     sudo_run_live pacman --config "$beta_conf" -U --noconfirm "$@" || return "$?"
-    if [ "$dry_run" -eq 0 ]; then
-      pacman_db=$(pacman-conf DBPath) || die 'Could not read the pacman database location.'
-      for name in polaris polaris-kms; do
-        [ -f "$key_root/$name.mtree" ] || continue
-        archived=$(sha256sum < "$key_root/$name.mtree") &&
-          installed=$(sha256sum < "${pacman_db%/}/local/$name-$beta_version/mtree") &&
-          [ "$archived" = "$installed" ] || die "The installed $name file manifest differs from the signed release."
-      done
-    fi
   fi
   if [ "$dry_run" -eq 0 ]; then
     read_beta_inventory
-    if [ "$manager" = dnf ]; then verify_beta_rpm_headers; want="0:$beta_version"; else want=$beta_version; fi
+    verify_installed_beta_contents
+    if [ "$manager" = dnf ]; then want="0:$beta_version"; else want=$beta_version; fi
     got=$(printf '%s\n' "$beta_inventory" | awk -v v="$want" '$2 == v {print $1}' | LC_ALL=C sort)
     wanted=polaris
     [ "$#" -eq 1 ] || wanted="polaris${lf}polaris-kms"

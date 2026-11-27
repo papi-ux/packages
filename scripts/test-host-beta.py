@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -54,6 +55,27 @@ class ReleaseOffer(unittest.TestCase):
             self.assertNotEqual(self.check(manager, offer).returncode, 0)
         self.assertNotEqual(self.check("dnf", offer, release="43").returncode, 0)
         self.assertNotEqual(self.check("dnf", offer, arch="aarch64").returncode, 0)
+
+    def test_equal_version_rebuilds_are_ambiguous_on_both_managers(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            package = root / "local/polaris-1.5.1beta.10-1"
+            package.mkdir(parents=True)
+            (root / "polaris.mtree").write_bytes(b"signed file manifest")
+            code = ('set -eu\ndie() { echo "$*" >&2; exit 1; }\npacman_conf() { echo "$key_root"; }\n' +
+                    shell_function("verify_installed_beta_contents").replace("pacman-conf DBPath", "pacman_conf DBPath") +
+                    'verify_installed_beta_contents')
+            for matches in (True, False):
+                (package / "mtree").write_bytes(b"signed file manifest" if matches else b"other file manifest")
+                for manager, version, row in (
+                        ("pacman", "1.5.1beta.10-1", "polaris 1.5.1beta.10-1"),
+                        ("dnf", RPM, f"polaris 0:{RPM} x86_64 {HOST_SHA if matches else KMS_SHA}")):
+                    with self.subTest(manager=manager, matches=matches):
+                        result = subprocess.run(["sh", "-c", code], capture_output=True, text=True,
+                                                env=dict(os.environ, key_root=temporary, manager=manager,
+                                                         beta_version=version, beta_host_header=HOST_SHA,
+                                                         beta_inventory=row))
+                        self.assertEqual(result.returncode, 0 if matches else 1, result.stderr)
 
 
 PROGRAM = shell_function("read_ostree_target").split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
