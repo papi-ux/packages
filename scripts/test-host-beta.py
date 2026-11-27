@@ -59,6 +59,31 @@ class ReleaseOffer(unittest.TestCase):
 PROGRAM = shell_function("read_ostree_target").split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
 
 
+class StableReview(unittest.TestCase):
+    def test_atomic_review_describes_the_selected_stable_recovery(self):
+        setup = """
+set -eu
+has_host() { return 0; }
+has_client() { return 1; }
+host_options_selected() { return 1; }
+say() { echo "$*"; }
+review_note() { echo "$*"; }
+host_channel=stable operation=install manager=rpm-ostree sep=- run_setup=0
+ostree_action=now host_options_reason=''
+"""
+        program = setup + shell_function("short_review") + "short_review\n"
+        for current, target, expected in (
+            ("1.5.1~beta.2-1", "1.5.1-1", "Switch the local Beta to Stable 1.5.1-1"),
+            ("1.5.1~beta.2-1", "", "Keep Polaris Beta 1.5.1~beta.2-1"),
+            ("external", "", "Its origin could not be verified"),
+        ):
+            with self.subTest(current=current, target=target):
+                result = subprocess.run(["sh", "-c", program], text=True, capture_output=True,
+                                        env={**os.environ, "local_beta_recovery": current, "return_stable_version": target})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(expected, result.stdout)
+
+
 class Deployment(unittest.TestCase):
     def setUp(self):
         self.boot = dict(booted=True, staged=False, unlocked="none", checksum=BOOT, osname="bazzite", serial=0)
