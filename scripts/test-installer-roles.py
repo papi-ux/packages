@@ -154,7 +154,12 @@ class RoleInstaller(unittest.TestCase):
                             inputs.append({"prompt": prompt, "keys": answer,
                                            "effectsSoFar": len(self.records("effects"))})
                             if changes:
-                                changes[0]()
+                                change = changes[0]
+                                if callable(change):
+                                    change()
+                                else:
+                                    columns, rows = change
+                                    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
                             os.write(fd, answer.encode())
                 else:
                     os.killpg(pid, signal.SIGKILL)
@@ -300,6 +305,14 @@ class RoleInstaller(unittest.TestCase):
                 view = self.terminal([(CHOOSER, keys)], size=(width, 24))
                 self.assertNotRegex(view, r"(?:\x1b\[A\x1b\[K){10,}")
                 self.assertIn("Nothing was changed.", view)
+        self.no_changes()
+
+    def test_resize_at_host_options_done_preserves_scrollback(self):
+        self.env.update(TERM="xterm-256color", LC_ALL="C.UTF-8")
+        view = self.terminal([(CHOOSER, "\n\n"), ("Space Toggle   Enter Select", "d\n", (37, 13)),
+                              (REVIEW, "q\n")], size=(80, 24))
+        self.assertNotRegex(view, r"(?:\x1b\[A\x1b\[K){10,}")
+        self.assertIn("Enter = Apply.", view)
         self.no_changes()
 
     def test_explicit_host_options_reject_incompatible_invocations(self):

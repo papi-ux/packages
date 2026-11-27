@@ -2913,7 +2913,7 @@ host_options() {
       q|Q|quit) cancel ;;
     esac
   done
-  if [ "$review_rows" -gt 0 ] && [ "$closed_panel_size" = "$review_size" ]; then
+  if [ "$review_rows" -gt 0 ] && [ -n "$review_size" ] && [ "$closed_panel_size" = "$review_size" ]; then
     clear_panel_rows $((review_rows + help_rows))
   fi
   panel_kind=actions
@@ -3206,7 +3206,7 @@ if [ "$guided" -eq 1 ]; then
   if ( : </dev/tty ) 2>/dev/null; then exec 5</dev/tty; else die 'No keyboard terminal. Use --dry-run or --yes with an explicit role.'; fi
   if [ "$selected_role" -eq 0 ] && [ -n "$host_reason" ] && [ -z "$nova_reason" ]; then role=client; fi
   # A resize can reflow scrollback even when the original size is restored.
-  trap 'review_size=""' WINCH
+  trap 'review_size=""; review_rows=0' WINCH
   interactive_review 3>&1
   trap - WINCH
   exec 5<&-
