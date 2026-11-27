@@ -251,6 +251,22 @@ else:
         self.assertNotIn("Start Polaris before sign-in. Keep account services", view)
         self.no_changes()
 
+    def test_piped_arrow_keys_reach_both_desktop_finish_actions(self):
+        self.finish_desktop(ready=True)
+        self.env.update(TERM="xterm-256color", LC_ALL="C.UTF-8")
+        pipe = [INSTALL_SH, "-c", '/bin/cat "$1" | "$2" -s -- --channel beta',
+                "installer", str(SOURCE), INSTALL_SH]
+        up, down = "\x1b[A", "\x1b[B"
+        # Both, Apply, Open Polaris, then Open Nova. The second menu starts on Done.
+        keys = down * 2 + "\n" + up + "\n" + down + "\n" + up + "\n"
+        view = self.terminal([(CHOOSER, keys)], argv=pipe, size=(80, 24))
+        self.assertIn("Nova installation verified", view)
+        self.assertIn("Polaris console ready: https://127.0.0.1:50801/", view)
+        self.assertEqual(self.records("launches"), [
+            ["xdg-open", "https://127.0.0.1:50801/"],
+            ["flatpak", "run", "--user", APP + "beta", "--standalone"],
+        ])
+
     def test_explicit_host_options_reject_incompatible_invocations(self):
         for flag in ("--enable-kms", "--enable-headless-boot"):
             for args in (("--role", "client"), ("--uninstall",), ("--no-setup",)):
