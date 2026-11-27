@@ -257,6 +257,16 @@ class RoleInstaller(unittest.TestCase):
             self.assertIn("Use Nova " + player, menu)
         self.assertIn("Polaris Beta " + polaris, view)
         self.assertIn("Nova Beta " + nova, view)
+        beta_reads = [call[-1] for call in self.records("calls") if "--write-out" in call]
+        self.assertEqual(beta_reads.count("https://updates.papi-ux.com/nova/beta.json"), 1)
+        self.assertEqual(beta_reads.count("https://repo.papi-ux.com/PUBLISHED_TAG"), 1)
+        self.no_changes()
+
+    def test_leaving_an_opted_product_resets_its_selection(self):
+        self.change(public_documents=public_beta_documents(nova="v1.6.0-beta.3"))
+        view = self.terminal([(CHOOSER, "2\n"), (REVIEW, "c\n"), (REVIEW, "b\n"),
+                              (CHOOSER, "1\n"), (REVIEW, "b\n"), (CHOOSER, "3\n"), (REVIEW, "q\n")])
+        self.assertIn("Use Nova Beta v1.6.0-beta.3", view.split("Choose an action")[-1])
         self.no_changes()
 
     def apply_channel_pair(self, host_beta, nova_beta):
@@ -336,6 +346,14 @@ class RoleInstaller(unittest.TestCase):
         self.assertIn("No public Polaris Beta", self.run_cli("--role", "host", "--host-channel", "beta", status=1))
         for args in (("--role", "client"), ("--uninstall",)):
             self.assertIn("--host-channel requires", self.run_cli(*args, "--host-channel", "beta", status=1))
+        self.no_changes()
+
+    def test_scripted_channels_use_available_public_identities(self):
+        tag = "v1.5.1-beta.2"
+        self.change(public_documents=public_beta_documents(tag, "v1.6.0-beta.3"))
+        view = self.run_cli("--role", "both", "--host-channel", "beta", "--channel", "beta", "--dry-run")
+        self.assertIn("/releases/download/" + tag + "/Polaris-fedora45-x86_64.rpm", view)
+        self.assertIn("Require signed Nova v1.6.0-beta.3 at " + "a" * 64, view)
         self.no_changes()
 
     def test_arrow_only_host_options_review_and_cancel(self):

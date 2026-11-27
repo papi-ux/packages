@@ -4192,8 +4192,12 @@ else
   if [ "$host_channel" = beta ]; then
     host_beta_offer="$(published_host_beta)" || host_beta_offer=''
     [ -n "$host_beta_offer" ] || die 'No public Polaris Beta is available for this PC. Run again with Stable.'
-    if [ "$dry_run" -eq 0 ]; then recheck_selected_betas || die 'The requested release changed before installation.'; fi
   fi
+  if has_client && [ "$operation" = install ] && [ "$channel" = beta ]; then
+    # The explicit Nova flag can also track a Beta branch between prereleases.
+    nova_beta_offer="$(published_nova_beta)" || nova_beta_offer=''
+  fi
+  if [ "$dry_run" -eq 0 ]; then recheck_selected_betas || die 'The requested release changed before installation.'; fi
   if [ "$operation" = uninstall ] && [ "$dry_run" -eq 0 ] && [ "$unattended" -eq 0 ]; then
     die 'Unattended removal requires --yes. Review it with --dry-run first.'
   fi
