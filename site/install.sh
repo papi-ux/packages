@@ -1745,7 +1745,11 @@ install_host() {
   if [ "$dry_run" -eq 0 ]; then host_service_state; fi
   say 'Browser window and pairing readiness were not checked.'
   say ''
-  say 'Upgrades now come with the rest of the system.'
+  if [ "${host_channel:-stable}" = beta ]; then
+    say 'Run the installer again for a newer Polaris Beta. System updates pick up Stable once it catches up.'
+  else
+    say 'Upgrades now come with the rest of the system.'
+  fi
   if [ "$enable_headless" -eq 0 ] || [ -n "$seat_command" ]; then say 'Optional:'; fi
   [ "$enable_headless" -eq 1 ] || labelled 'Background host' 15 'systemctl --user enable --now polaris'
   if [ "$guided" -eq 0 ] && ! host_options_selected && [ "${host_channel:-stable}" = stable ]; then
