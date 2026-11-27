@@ -112,16 +112,24 @@ elif tool == "rpmkeys":
         reject()
 elif tool == "rpm":
     packages = state["packages"]
-    if args[0] == "-q":
+    if args == ["-q", "--qf", "%{NAME} %{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}\\n",
+                "polaris.x86_64", "polaris-kms.x86_64"]:
+        for name in ("polaris", "polaris-kms"):
+            if name not in packages:
+                sys.exit(1)
+            evr = packages[name]
+            print(name, (evr if ":" in evr else "0:" + evr) + ".x86_64")
+    elif args[0] == "-q":
         if args[-1] not in packages:
             sys.exit(1)
         if "--quiet" not in args:
             print(packages[args[-1]])
-    elif args == ["-qa", "--qf", "%{NEVRA}\\n", "polaris"]:
+    elif args[:3] == ["-qa", "--qf", "%{NEVRA}\\n"] and args[3:] in (["polaris"], ["polaris", "polaris-kms"]):
         if state.get("rpm_read_error"):
             sys.exit(2)
-        if "polaris" in packages:
-            print("polaris-" + packages["polaris"] + ".x86_64")
+        for name in args[3:]:
+            if name in packages:
+                print(f"{name}-{packages[name]}.x86_64")
     elif args[:1] == ["-qa"]:
         print("\n".join(packages))
     elif args[0] == "--import":
@@ -137,8 +145,8 @@ elif tool == "rpm":
         reject()
 elif tool == "dnf" and args[:1] in (["install"], ["upgrade"]):
     effect()
-    for name in args[2:]:
-        state["packages"][name] = version
+    targets = {name: version for name in args[1:] if not name.startswith("-")}
+    state["packages"].update(state.get("transaction_packages", targets))
     save()
 elif tool == "install":
     effect()
@@ -165,17 +173,21 @@ elif tool == "rpm-ostree":
             if "-" not in evr:
                 evr += "-1"
             print(f" {name}-{evr}.x86_64")
-    elif args == ["install", "--idempotent", "polaris"]:
+    elif args[:2] == ["install", "--idempotent"] and args[2:] in (["polaris"], ["polaris-kms"], ["polaris", "polaris-kms"]):
         effect()
         parent = staged or boot
         state["pending"] = {**parent, "booted": False, "staged": True, "checksum": "c" * 64,
                             "base-checksum": parent.get("base-checksum", parent["checksum"]),
-                            "requested-packages": sorted(set(parent["requested-packages"]) | {"polaris"}),
+                            "requested-packages": sorted(set(parent["requested-packages"]).union(args[2:])),
                             **state.get("stage_fields", {})}
+        # The signed helper depends on the exact regular package version.
+        solved = {name: version for name in {"polaris", *args[2:]}}
         state["pending_packages"] = {**state.get("pending_packages", state["packages"]),
-                                     "polaris": version, **state.get("layer_packages", {})}
+                                     **solved, **state.get("layer_packages", {})}
         if state.get("missing_staged_rpm"):
             del state["pending_packages"]["polaris"]
+        if state.get("missing_staged_kms"):
+            del state["pending_packages"]["polaris-kms"]
         save()
     elif staged and args == ["db", "diff", "--format=json", boot["checksum"], staged["checksum"]]:
         changes = []
@@ -208,9 +220,10 @@ elif tool == "rpm-ostree":
         reject()
 elif tool == "pacman":
     if args[:1] == ["-Q"]:
-        if args[1] not in state["packages"]:
-            sys.exit(1)
-        print(args[1], state["packages"][args[1]])
+        for name in args[1:]:
+            if name not in state["packages"]:
+                sys.exit(1)
+            print(name, state["packages"][name])
     elif args == ["-Qq"]:
         print("\n".join(state["packages"]))
     elif args[:1] == ["-R"]:
@@ -220,7 +233,10 @@ elif tool == "pacman":
         save()
     elif args[:1] == ["-Syu"]:
         effect()
-        state["packages"]["polaris"] = version
+        targets = {"polaris": version}
+        if "polaris-kms" in state["packages"] or "polaris/polaris-kms" in args:
+            targets["polaris-kms"] = version
+        state["packages"].update(state.get("transaction_packages", targets))
         save()
     else:
         reject()

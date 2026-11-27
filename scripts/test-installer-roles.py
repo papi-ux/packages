@@ -472,6 +472,183 @@ else:
         self.assertNotIn("Nova installation verified", view)
         self.assertNotIn("Open Nova:", view)
 
+    def capture_package_completion(self):
+        # Package tests stop at the real installer's handoff to the separate
+        # account setup suite. Inventory Python still runs normally.
+        python = self.bin / "python3"
+        python.unlink()
+        python.write_text(f"""#!{sys.executable}
+import json, os, sys
+from pathlib import Path
+if len(sys.argv) > 2 and Path(sys.argv[2]).name == 'finish-host.py':
+    with (Path(os.environ['FIXTURE']) / 'completion').open('a') as log:
+        print(json.dumps(sys.argv[3:5]), file=log)
+else:
+    os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
+""")
+        python.chmod(0o755)
+
+    def test_kms_packages_fedora_fresh_existing_and_upgrade(self):
+        self.capture_package_completion()
+        for installed, action in [({}, "install"), ({"polaris": "1.4.13-1"}, "install"),
+                                  ({"polaris": "1.4.13-1", "polaris-kms": "1.4.13-1"}, "upgrade")]:
+            with self.subTest(installed=installed):
+                self.change(packages={"unrelated": "7", **installed})
+                offset = len(self.records("effects"))
+                view = self.run_cli("--role", "host", "--enable-kms")
+                transactions = [c for c in self.records("effects")[offset:] if c[0] == "dnf"]
+                self.assertEqual(transactions, [["dnf", action, "-y", "--from-repo=polaris", "--no-allow-downgrade",
+                                                 "polaris", "polaris-kms"]])
+                self.assertIn("Verified polaris and polaris-kms at 0:1.5.0-1.x86_64", view)
+                self.assertEqual(self.state["packages"], {"unrelated": "7", "polaris": "1.5.0-1", "polaris-kms": "1.5.0-1"})
+        self.assertIn("gpgcheck=1\nrepo_gpgcheck=1\n", (self.case / "polaris.repo").read_text())
+
+    def test_kms_packages_arch_and_cachyos_full_upgrade(self):
+        self.capture_package_completion()
+        for distro, installed, targets in [
+                ("arch", {}, ["--needed", "polaris/polaris", "polaris/polaris-kms"]),
+                ("cachyos", {"polaris": "1.4.13-1"}, ["--needed", "polaris/polaris>=1.4.13-1", "polaris/polaris-kms"]),
+                ("arch", {"polaris": "1.4.13-1", "polaris-kms": "1.4.13-1"}, [])]:
+            with self.subTest(distro=distro, installed=installed):
+                self.os_file.write_text(f"ID={distro}\nID_LIKE=arch\n")
+                self.change(packages={"unrelated": "7", **installed})
+                offset = len(self.records("effects"))
+                view = self.run_cli("--role", "host", "--enable-kms")
+                self.assertIn("Verified polaris and polaris-kms at 1.5.0-1", view)
+                self.assertEqual([c for c in self.records("effects")[offset:] if c[0] == "pacman"],
+                                 [["pacman", "-Syu", "--noconfirm", *targets]])
+                self.assertEqual(self.state["packages"]["polaris-kms"], self.state["packages"]["polaris"])
+        self.assertIn("SigLevel = Required DatabaseRequired", (self.case / "pacman.conf").read_text())
+
+    def test_kms_packages_readback_blocks_setup_and_player(self):
+        self.capture_package_completion()
+        for distro in ("fedora", "arch"):
+            self.os_file.write_text(f"ID={distro}\nVERSION_ID=45\n")
+            for helper in (None, "1:1.5.0-1"):
+                with self.subTest(distro=distro, helper=helper):
+                    transaction = {"polaris": "1.5.0-1"}
+                    if helper:
+                        transaction["polaris-kms"] = helper
+                    self.change(packages={"unrelated": "7"}, transaction_packages=transaction)
+                    view = self.run_cli("--role", "both", "--enable-kms", status=1)
+                    self.assertIn("Host setup was skipped", view)
+                    self.assertIn("Nova was not attempted", view)
+                    self.assertEqual(self.records("completion"), [])
+                    self.assertNotIn(APP + "stable", self.state["refs"])
+
+    def test_kms_packages_dry_run_preserves_system(self):
+        for distro, ostree, command in [
+                ("fedora", False, "dnf install -y --from-repo=polaris --no-allow-downgrade polaris polaris-kms"),
+                ("fedora", True, "rpm-ostree install --idempotent polaris polaris-kms"),
+                ("arch", False, "pacman -Syu --noconfirm --needed polaris/polaris polaris/polaris-kms")]:
+            with self.subTest(distro=distro, ostree=ostree):
+                self.os_file.write_text(f"ID={distro}\nVERSION_ID=45\n")
+                self.change(ostree=ostree)
+                self.assertIn(command, self.run_cli("--role", "host", "--enable-kms", "--dry-run"))
+                self.no_changes()
+
+    def test_kms_packages_ostree_fresh_and_idempotent_live_pair(self):
+        self.capture_package_completion()
+        self.change(ostree=True, layer_packages={"runtime": "7-2"})
+        view = self.run_cli("--role", "both", "--enable-kms")
+        boot, target = "b" * 64, "c" * 64
+        self.assertIn("polaris-1.5.0-1.x86_64 and polaris-kms-1.5.0-1.x86_64 installed on this boot", view)
+        self.assertEqual(self.state["packages"], self.state["pending_packages"])
+        self.assertEqual(self.state["pending"]["requested-packages"], ["polaris", "polaris-kms"])
+        self.assertEqual([c for c in self.records("effects") if c[0] == "rpm-ostree"],
+                         [["rpm-ostree", "install", "--idempotent", "polaris", "polaris-kms"],
+                          ["rpm-ostree", "apply-live", "--target", target]])
+        self.assertIn(APP + "stable", self.state["refs"])
+        effects = self.records("effects")
+        self.run_cli("--role", "host", "--enable-kms")
+        self.assertEqual(self.records("effects"), effects)
+        self.assertEqual(self.records("completion"), [["now", boot], ["now", boot]])
+
+    def test_kms_packages_ostree_regular_present_layers_only_helper(self):
+        self.capture_package_completion()
+        self.change(ostree=True, packages={"unrelated": "7", "polaris": "1.5.0-1"})
+        self.run_cli("--role", "host", "--enable-kms")
+        self.assertEqual(self.state["pending"]["requested-packages"], ["polaris-kms"])
+        self.assertEqual(self.state["packages"]["polaris-kms"], "1.5.0-1")
+        self.assertEqual([c for c in self.records("effects") if c[0] == "rpm-ostree"],
+                         [["rpm-ostree", "install", "--idempotent", "polaris-kms"],
+                          ["rpm-ostree", "apply-live", "--target", self.state["pending"]["checksum"]]])
+        self.assertEqual(self.records("completion"), [["now", "b" * 64]])
+
+    def test_kms_packages_ostree_preserves_pending_base_requests_and_defers(self):
+        self.capture_package_completion()
+        self.change(packages={"unrelated": "7", "polaris": "1.5.0-1"})
+        self.pending_update({"polaris": "1.5.0-1", "unrelated": "8", "player-layer": "4-1", "local-tool": "7-1"})
+        self.run_cli("--role", "host", "--enable-kms")
+        self.assertNotIn("polaris-kms", self.state["packages"])
+        self.assertEqual(self.state["pending_packages"], {"polaris": "1.5.0-1", "polaris-kms": "1.5.0-1",
+                                                         "unrelated": "8", "player-layer": "4-1", "local-tool": "7-1"})
+        pending = self.state["pending"]
+        self.assertEqual(pending["requested-packages"], ["player-layer", "polaris-kms"])
+        self.assertEqual(pending["requested-local-packages"], ["local-tool-7-1.x86_64"])
+        self.assertEqual(pending["base-checksum"], "f" * 64)
+        self.assertEqual([c for c in self.records("effects") if c[0] == "rpm-ostree"],
+                         [["rpm-ostree", "install", "--idempotent", "polaris-kms"]])
+        effects = self.records("effects")
+        self.run_cli("--role", "host", "--enable-kms")
+        self.assertEqual(self.records("effects"), effects)
+        self.assertEqual(self.records("completion"), [["after-reboot", pending["checksum"]]] * 2)
+
+    def test_kms_packages_ostree_booted_or_previously_staged_pair(self):
+        self.capture_package_completion()
+        pair = {"polaris": "1.5.0-1", "polaris-kms": "1.5.0-1", "unrelated": "7"}
+        self.change(ostree=True, packages=pair)
+        self.run_cli("--role", "host", "--enable-kms")
+        self.pending_update({**pair, "unrelated": "8"})
+        self.run_cli("--role", "host", "--enable-kms")
+        self.assertEqual(self.records("effects"), [])
+        self.assertEqual(self.records("completion"), [["now", "b" * 64], ["after-reboot", "d" * 64]])
+
+    def test_kms_packages_ostree_regular_replacement_waits_for_reboot(self):
+        self.capture_package_completion()
+        self.change(ostree=True, packages={"unrelated": "7", "polaris": "1.4.13-1"})
+        view = self.run_cli("--role", "host", "--enable-kms")
+        self.assertIn("staged for the next boot", view)
+        self.assertNotIn("polaris-kms", self.state["packages"])
+        self.assertEqual(self.records("completion"), [["after-reboot", "c" * 64]])
+        self.assertFalse(any(c[:2] == ["rpm-ostree", "apply-live"] for c in self.records("calls")))
+
+    def test_kms_packages_ostree_incomplete_target_or_unreviewed_changes(self):
+        self.capture_package_completion()
+        for changes, error in [
+                ({"missing_staged_kms": True}, "without a verified staged Polaris RPM"),
+                ({"layer_packages": {"polaris-kms": "1:1.5.0-1"}}, "different versions"),
+                ({"stage_fields": {"requested-packages": ["polaris", "polaris-kms"]}}, "other package requests changed"),
+                ({"stage_fields": {"base-checksum": "e" * 64}}, "base image"),
+                ({"diff_fields": {"pkgdiff": []}}, "Could not identify a safe live target"),
+                ({"switch_after_diff": True}, "deployment changed before live apply")]:
+            with self.subTest(changes=changes):
+                state = {**ORIGINAL, "packages": {"unrelated": "7", "polaris": "1.5.0-1"}, "ostree": True, **changes}
+                (self.case / "state.json").write_text(json.dumps(state))
+                self.assertIn(error, self.run_cli("--role", "both", "--enable-kms", status=1))
+                self.assertNotIn("polaris-kms", self.state["packages"])
+                self.assertNotIn(APP + "stable", self.state["refs"])
+        self.assertFalse(any(c[:2] == ["rpm-ostree", "apply-live"] for c in self.records("calls")))
+        self.assertEqual(self.records("completion"), [])
+
+    def test_kms_packages_ostree_live_helper_mismatch_stops_setup(self):
+        self.capture_package_completion()
+        self.change(ostree=True, live_packages={"polaris-kms": "1:1.5.0-1"})
+        view = self.run_cli("--role", "both", "--enable-kms", status=1)
+        self.assertIn("could not be verified", view)
+        self.assertEqual(self.records("completion"), [])
+        self.assertNotIn(APP + "stable", self.state["refs"])
+
+    def test_kms_packages_ostree_review_binds_boot_even_when_the_same_pair_is_staged(self):
+        self.capture_package_completion()
+        self.change(packages={"unrelated": "7", "polaris": "1.4.13-1"})
+        self.pending_update({"polaris": "1.5.0-1", "polaris-kms": "1.5.0-1", "unrelated": "8"})
+        view = self.terminal([(REVIEW, "a\n", lambda: self.change(packages={"unrelated": "7", "polaris": "1.4.12-1"})),
+                              (REVIEW, "q\n")], args=["--role", "host", "--enable-kms"])
+        self.assertIn("The plan changed", view)
+        self.assertEqual(self.records("completion"), [])
+        self.no_changes()
+
     def test_ostree_clean_install_is_live_and_signed(self):
         self.change(ostree=True, layer_packages={"runtime": "1-1"})
         view = self.run_cli("--role", "both", "--no-setup")
