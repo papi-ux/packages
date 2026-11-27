@@ -444,6 +444,17 @@ else:
         self.assertEqual([], self.records("privilege"))
         self.assertNotIn("polaris", self.state["packages"])
 
+    def test_player_on_opensuse_without_awk(self):
+        self.os_file.write_text('ID="opensuse-tumbleweed"\nID_LIKE="opensuse suse"\nPRETTY_NAME="openSUSE Tumbleweed"\n')
+        (self.bin / "awk").unlink()
+        before = self.run_cli("--role", "client", "--dry-run")
+        self.assertIn("openSUSE Tumbleweed", before)
+        self.assertEqual([], self.records("effects"))
+        self.assertIn("Installed Nova stable", self.run_cli("--role", "client"))
+        self.assertIn("already installed", self.run_cli("--role", "client"))
+        self.assertIn("Removed " + APP + "stable", self.run_cli("--yes", "--uninstall", "--role", "client"))
+        self.assertEqual([], self.records("privilege"))
+
     def test_legacy_unattended_host_then_upgrade_then_installed(self):
         self.assertIn("Installed Polaris 1.5.0-1.", self.run_cli())
         self.assertIn(["polaris", "--setup-host"], self.records("effects"))
@@ -560,6 +571,12 @@ else:
         repo = self.case / "data/flatpak/repo"
         config = repo / "config"
         original = config.read_text()
+        for changed in (
+                original.replace("gpg-verify=true", "gpg-verify=true\ngpg-verify=true"),
+                original.replace('[remote "nova"]', '[remote "nova"]\n[remote "nova"]'),
+                original.replace("gpg-verify=true", "gpg-verify=true\nunexpected-setting=true")):
+            config.write_text(changed)
+            self.assertIn("signature checks", self.run_cli("--role", "client", status=1))
         config.write_text(original.replace("gpg-verify-summary=true", "gpg-verify-summary=false"))
         self.assertIn("signature checks", self.run_cli("--role", "client", status=1))
         config.write_text(original)

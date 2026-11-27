@@ -358,14 +358,22 @@ setup_host_run() {
 # name separate from the distribution's edition (a KDE session can run on either).
 os_release="$(cat /etc/os-release 2>/dev/null || cat /usr/lib/os-release 2>/dev/null)" ||
   die 'Linux os-release is unavailable. See https://papi-ux.com/docs/quickstart/'
-os_field() {
-  printf '%s\n' "$os_release" | awk -v name="$1" '
-    index($0, name "=") == 1 {
-      value = substr($0, length(name) + 2)
-      if (value ~ /^".*"$/ || value ~ /^\047.*\047$/) value = substr(value, 2, length(value) - 2)
-      print value; exit
-    }'
-}
+os_field() (
+  while IFS= read -r line; do
+    case "$line" in
+      "$1="*)
+        value=${line#*=}
+        case "$value" in
+          \"*\"|\'*\') value=${value#?}; value=${value%?} ;;
+        esac
+        printf '%s\n' "$value"
+        return
+        ;;
+    esac
+  done <<OS_RELEASE
+$os_release
+OS_RELEASE
+)
 distro="$(os_field ID)"
 id_like="$(os_field ID_LIKE)"
 VERSION_ID="$(os_field VERSION_ID)"
@@ -1571,18 +1579,34 @@ nova_launch() { printf 'flatpak run --user %s --standalone' "$nova_ref"; }
 # Flatpak creates this remote from the pinned descriptor below. A name or URL
 # alone is insufficient evidence for reusing an existing remote. Accept the
 # standard local config + pinned public key; unusual trust stores use Get Nova.
-nova_trust_config() {
-  [ -f "$user_flatpak/repo/config" ] || return 1
-  awk -v url="$NOVA_FEED/repo" '
-    /^\[/ { in_remote=($0=="[remote \"nova\"]"); if (in_remote) groups++; next }
-    !in_remote || /^[[:space:]]*([#;]|$)/ { next }
-    $0=="url=" url { urls++; next }
-    $0=="gpg-verify=true" { commits++; next }
-    $0=="gpg-verify-summary=true" { summaries++; next }
-    /^xa\.(title|comment|homepage|icon|description|default-branch)(-is-set)?=/ { next }
-    { invalid=1 }
-    END { exit !(groups==1 && urls==1 && commits==1 && summaries==1 && !invalid) }
-  ' "$user_flatpak/repo/config"
+nova_trust_config() (
+  config_file="$user_flatpak/repo/config"
+  [ -f "$config_file" ] || return 1
+  in_remote=0 groups=0 urls=0 commits=0 summaries=0
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      '[remote "nova"]') in_remote=1; groups=$((groups + 1)); continue ;;
+      '['*) in_remote=0; continue ;;
+    esac
+    [ "$in_remote" -eq 1 ] || continue
+    case "$line" in
+      "url=$NOVA_FEED/repo") urls=$((urls + 1)) ;;
+      gpg-verify=true) commits=$((commits + 1)) ;;
+      gpg-verify-summary=true) summaries=$((summaries + 1)) ;;
+      *) printf '%s\n' "$line" | grep -Eq '^[[:space:]]*([#;]|$)|^xa\.(title|comment|homepage|icon|description|default-branch)(-is-set)?=' || return 1 ;;
+    esac
+  done < "$config_file" || return 1
+  [ "$groups" -eq 1 ] && [ "$urls" -eq 1 ] && [ "$commits" -eq 1 ] && [ "$summaries" -eq 1 ]
+)
+
+flatpak_tab=$(printf '\t')
+
+# Match literal leading columns, including the following tab. This keeps dots
+# in an application ID literal and preserves empty fields for cut.
+flatpak_rows() {
+  while IFS= read -r row; do
+    case "$row" in "$1$flatpak_tab"*) printf '%s\n' "$row" ;; esac
+  done
 }
 
 read_remotes() {
@@ -1593,8 +1617,9 @@ read_remotes() {
 # Writes the URL and options of the named remote to shell variables. Flatpak
 # emits tab-separated columns without a header when stdout is a pipe.
 remote_row() {
-  remote_url="$(printf '%s\n' "$remotes" | awk -F '\t' -v name="$1" '$1==name {print $2}')"
-  remote_options="$(printf '%s\n' "$remotes" | awk -F '\t' -v name="$1" '$1==name {print $3}')"
+  remote_rows="$(printf '%s\n' "$remotes" | flatpak_rows "$1")"
+  remote_url="$(printf '%s\n' "$remote_rows" | cut -s -f2)"
+  remote_options="$(printf '%s\n' "$remote_rows" | cut -s -f3)"
   if [ -n "$remote_url" ]; then
     [ "${remote_url%/}" = "$2" ] || die "The user remote $1 points elsewhere. See $nova_manual"
     case "$remote_options" in *no-gpg-verify*|*disabled*) die "The user remote $1 is disabled or unsigned. See $nova_manual" ;; esac
@@ -1616,10 +1641,12 @@ check_nova_remote() {
     (umask 077; mkdir -p "$nova_tmp/gnupg")
     keys="$(gpg --no-options --homedir "$nova_tmp/gnupg" --no-autostart --batch --quiet --with-colons --show-keys "$ring")" ||
       die 'Could not read the local Nova signing keyring.'
-    primary="$(printf '%s\n' "$keys" | awk -F: '
-      $1=="pub" {n++; primary=1; next} $1=="sub" {primary=0}
-      primary && $1=="fpr" {print $10; primary=0} END {if (n!=1) exit 1}
-    ')" && [ "$primary" = "$NOVA_FINGERPRINT" ] ||
+    # A subkey may also have a fingerprint. Only the first fingerprint for
+    # the one primary public key can establish the publisher.
+    public_count="$(printf '%s\n' "$keys" | grep -Ec '^pub(:|$)')" &&
+      [ "$public_count" = 1 ] &&
+      primary="$(printf '%s\n' "$keys" | sed -n '/^pub:/,/^sub:/{ /^fpr:/p; }' | head -n 1 | cut -s -d: -f10)" &&
+      [ "$primary" = "$NOVA_FINGERPRINT" ] ||
       die 'The local Nova keyring does not contain exactly the pinned publisher key.'
   fi
 }
@@ -1633,12 +1660,14 @@ nova_inventory() {
   nova_before='' runtime_present=0 remotes=''
   [ -d "$user_flatpak/repo" ] || return 0
   apps="$(flatpak list --user --app --columns=application,arch,branch)" || die 'Could not read installed user Flatpaks.'
-  installed="$(printf '%s\n' "$apps" | awk -F '\t' -v app="$NOVA_APP" -v branch="$channel" '
-    NF==0 {next}
-    NF!=3 || $1 !~ /^[A-Za-z0-9._-]+$/ || $2 !~ /^[A-Za-z0-9._-]+$/ || $3 !~ /^[A-Za-z0-9._-]+$/ {bad=1}
-    $1==app && $2=="x86_64" && $3==branch {found++}
-    END {if (bad || found>1) exit 1; print found+0}
-  ')" || die 'Could not interpret the installed user Flatpak inventory.'
+  component='[A-Za-z0-9._-]+'
+  malformed="$(printf '%s\n' "$apps" | LC_ALL=C sed -E "/^$/d; /^$component$flatpak_tab$component$flatpak_tab$component\$/d")" ||
+    die 'Could not interpret the installed user Flatpak inventory.'
+  [ -z "$malformed" ] || die 'Could not interpret the installed user Flatpak inventory.'
+  app_row="$NOVA_APP${flatpak_tab}x86_64$flatpak_tab$channel"
+  installed="$(printf '%s\n' "$apps" | grep -Fxc "$app_row")" || [ "$?" -eq 1 ] ||
+    die 'Could not interpret the installed user Flatpak inventory.'
+  case "$installed" in 0|1) ;; *) die 'Could not interpret the installed user Flatpak inventory.' ;; esac
   if [ "$installed" -eq 1 ]; then
     nova_before="$(flatpak info --user --show-commit "$nova_ref")" || die 'Could not read the installed Nova commit.'
     valid_commit "$nova_before" || die 'The installed Nova commit is unknown.'
@@ -1650,7 +1679,8 @@ nova_inventory() {
   [ "$operation" = install ] || return 0
   read_remotes
   runtimes="$(flatpak list --user --runtime --columns=application,arch,branch,origin)" || die 'Could not read installed user runtimes.'
-  runtime_origin="$(printf '%s\n' "$runtimes" | awk -F '\t' -v r="${NOVA_RUNTIME#runtime/}" '$1 "/" $2 "/" $3 == r {print $4}')"
+  runtime_columns="$(printf '%s' "${NOVA_RUNTIME#runtime/}" | tr '/' '\t')"
+  runtime_origin="$(printf '%s\n' "$runtimes" | flatpak_rows "$runtime_columns" | cut -s -f4)"
   case "$runtime_origin" in flathub) runtime_present=1 ;; '') ;; *) die 'KDE 6.10 is installed from another origin. Use Get Nova.' ;; esac
 }
 valid_commit() {
@@ -2636,12 +2666,21 @@ settle_review_heading() {
 }
 
 # Only count single terminal rows. Counting bytes is conservative for wide glyphs.
-fitting_text_rows() {
+fitting_text_rows() (
   if [ -z "$1" ]; then printf '0\n'; return; fi
-  printf '%s\n' "$2" | LC_ALL=C awk -v width="${1#* }" '
-    length >= width || /[[:cntrl:]]/ { wrapped=1 }
-    END { print wrapped ? 0 : NR }'
-}
+  LC_ALL=C
+  export LC_ALL
+  width=${1#* }
+  rows=0
+  while IFS= read -r line; do
+    if [ "${#line}" -ge "$width" ]; then printf '0\n'; return; fi
+    case "$line" in *[[:cntrl:]]*) printf '0\n'; return ;; esac
+    rows=$((rows + 1))
+  done <<REVIEW_TEXT
+$2
+REVIEW_TEXT
+  printf '%s\n' "$rows"
+)
 
 review_commands() (
   dry_run=1
