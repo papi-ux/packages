@@ -89,6 +89,7 @@ class DesktopSetup(unittest.TestCase):
         self.restart_noop = False
         self.versions = {"polaris": "1.5.0-1", "polaris-kms": "1.5.0-1"}
         self.nvidia_library = None
+        self.on_probe = None
 
     def command(self, args, **_):
         args = list(args)
@@ -116,6 +117,8 @@ class DesktopSetup(unittest.TestCase):
                     output = "".join(f"{n} {self.versions[n]}\n" if args[0] == "pacman" else
                                      f"{n} 0:{self.versions[n]}.x86_64\n" for n in names)
         elif args == [sys.executable, "--setup-host", "--help"]:
+            if self.on_probe:
+                self.on_probe()
             output = ("--enable-kms (on rpm-ostree hosts through systemd's userdb, never\n /etc/group)."
                       if self.fixed_userdb else "--enable-kms Add this account to the polaris-kms group.")
         elif args == [sys.executable, "--setup-host"]:
@@ -535,6 +538,55 @@ class DesktopSetup(unittest.TestCase):
         self.assertIn(["rpm-ostree", "db", "list", B], self.calls[:self.calls.index(sudo[0])])
         self.assertEqual(self.running, KMS)
         self.assertFalse(self.job.exists())
+
+    def test_live_applied_rerun_before_restart_waits_on_the_same_request(self):
+        self.fixed_userdb = False
+        self.live_apply()
+        self.invoke("now", A, options=("1", "0"), next_deployment=B)
+        saved = self.job.read_bytes(), self.helper.read_bytes()
+        self.calls.clear()
+        result = self.invoke("now", A, options=("1", "0"), next_deployment=B)
+        self.assertIn("KMS capture: Waiting for a compatible Polaris update.", result)
+        self.assertEqual(self.calls, [["rpm-ostree", "status", "--json"]])
+        self.assertEqual((self.job.read_bytes(), self.helper.read_bytes()), saved)
+        self.assertEqual(sorted(p.name for p in self.job.parent.iterdir()), [self.job.name])
+        self.assertEqual(sorted(p.name for p in self.helper.parent.glob("finish-host*.py")), [self.helper.name])
+
+    def test_live_commit_with_a_different_polaris_pair_is_refused(self):
+        self.versions = {name: "1.5.1-2" for name in self.versions}
+        self.commit_versions = {name: "1.5.0-1" for name in self.versions}
+        self.live_apply()
+        with self.assertRaisesRegex(SystemExit, "does not match the booted deployment"):
+            self.invoke("now", A, options=("1", "0"), next_deployment=B)
+        self.assertIn(["rpm-ostree", "db", "list", B], self.calls)
+        self.assertFalse(any(c[0] == "sudo" for c in self.calls))
+        self.assertFalse(self.job.exists() or self.helper.exists())
+
+    def test_live_deployment_changing_during_the_probe_is_refused(self):
+        self.versions = {name: "1.5.1-2" for name in self.versions}
+        changes = (({"live-replaced": "c" * 64}, {}, "deployment changed during the KMS check"),
+                   ({"unlocked": "hotfix"}, {}, "Could not verify the immutable deployment"),
+                   ({"live-replaced": None}, {}, "Could not verify the immutable deployment"),
+                   ({}, {"transaction": {"id": "upgrade"}}, "Could not verify the booted Polaris deployment"),
+                   ({"live-inprogress": "d" * 64}, {}, "Could not verify the booted Polaris deployment"))
+        for fields, state, error in changes:
+            with self.subTest(fields=fields, state=state):
+                self.live_apply()
+                self.transaction = None
+                self.calls.clear()
+
+                def change(fields=fields, state=state):
+                    self.boot_fields = {**self.boot_fields, **fields}
+                    for key, value in state.items():
+                        setattr(self, key, value)
+                self.on_probe = change
+                with self.assertRaisesRegex(SystemExit, error):
+                    self.invoke("now", A, options=("1", "0"), next_deployment=B)
+                help_call = [sys.executable, "--setup-host", "--help"]
+                self.assertIn(help_call, self.calls)
+                self.assertEqual(self.calls[self.calls.index(help_call) + 1:], [["rpm-ostree", "status", "--json"]])
+                self.assertFalse(any(c[0] == "sudo" for c in self.calls))
+                self.assertFalse(self.job.exists() or self.helper.exists())
 
     def test_unattributed_or_other_unlocks_are_refused_before_any_change(self):
         self.versions = {name: "1.5.1-2" for name in self.versions}

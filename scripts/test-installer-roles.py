@@ -1070,8 +1070,12 @@ if len(sys.argv) > 2 and Path(sys.argv[2]).name == 'finish-host.py':
     sys.argv = sys.argv[2:]
     boot_id = Path(os.environ['FIXTURE'], 'boot-id')
     boot_id.write_text('boot-1\\n')
-    code = Path(sys.argv[0]).read_text().replace('POLARIS = "/usr/bin/polaris"', 'POLARIS = "polaris"')
-    code = code.replace('Path("/proc/sys/kernel/random/boot_id")', f'Path({{str(boot_id)!r}})')
+    code = Path(sys.argv[0]).read_text()
+    for old, new in (('POLARIS = "/usr/bin/polaris"', 'POLARIS = "polaris"'),
+                     ('Path("/proc/sys/kernel/random/boot_id")', f'Path({{str(boot_id)!r}})')):
+        # Fail loudly if the shipped helper no longer has a substituted line.
+        assert code.count(old) == 1, old
+        code = code.replace(old, new)
     with patch('os.geteuid', return_value=1000), patch('pwd.getpwuid', return_value=SimpleNamespace(pw_name='player')):
         exec(compile(code, sys.argv[0], 'exec'), {{'__name__': '__main__', '__file__': sys.argv[0]}})
 else:
@@ -1097,14 +1101,21 @@ else:
         self.assertEqual(plan["next_deployment"], target)
         self.assertIn(f"X-Polaris-Deployment={boot}\n", job.read_text())
         saved = job.read_bytes()
-        # The same request is recognized on the finalized deployment.
-        self.change(boot_fields={"checksum": target}, pending=None)
+        entries = lambda: sorted(p.name for p in job.parent.glob("com.papiux.PolarisInstaller*.desktop"))
+        self.assertEqual(entries(), [job.name])
+        # A rerun on the same live boot waits again on the same request, and
+        # so does a rerun on the finalized deployment. Neither adds an entry.
         effects = self.records("effects")
-        self.assertIn("KMS capture: Waiting for a compatible Polaris update.",
-                      self.run_cli("--role", "host", "--enable-kms"))
-        self.assertEqual(self.records("effects"), effects)
-        self.assertEqual(job.read_bytes(), saved)
-        self.assertFalse([c for c in self.records("privilege") if "--setup-host" in c])
+        for boot_fields in (self.state["boot_fields"], {"checksum": target}):
+            with self.subTest(boot_fields=boot_fields):
+                self.change(boot_fields=boot_fields, **({} if "live-replaced" in boot_fields else {"pending": None}))
+                rerun = self.run_cli("--role", "host", "--enable-kms")
+                self.assertIn("KMS capture: Waiting for a compatible Polaris update.", rerun)
+                self.assertNotIn("Polaris setup could not finish", rerun)
+                self.assertEqual(self.records("effects"), effects)
+                self.assertEqual(job.read_bytes(), saved)
+                self.assertEqual(entries(), [job.name])
+                self.assertFalse([c for c in self.records("privilege") if "--setup-host" in c])
 
     def test_kms_packages_ostree_regular_present_layers_only_helper(self):
         self.capture_package_completion()
