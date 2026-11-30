@@ -26,6 +26,8 @@ INSTALLER = Path(__file__).resolve().parents[1] / "site/install.sh"
 A, B = "a" * 64, "b" * 64
 KMS = "/usr/libexec/polaris/polaris-kms"
 OVERRIDE = f"[Service]\nExecStart=\nExecStart={KMS}\n"
+# CLOCK_MONOTONIC microseconds on either side of the fake clock's 1000-1200 s.
+BEFORE_RELOAD, AFTER_RELOAD = 500 * 1_000_000, 10 ** 12
 
 
 class DesktopSetup(unittest.TestCase):
@@ -87,6 +89,12 @@ class DesktopSetup(unittest.TestCase):
         self.service_states = []
         self.service_start_error = None
         self.restart_noop = False
+        # The fake clock starts at 1000 s. A main process started before the
+        # helper's daemon-reload has an earlier CLOCK_MONOTONIC timestamp.
+        self.main_started = 0
+        self.starting = False
+        self.hide_exe = False
+        self.reload_ignores_drop_in = False
         self.versions = {"polaris": "1.5.0-1", "polaris-kms": "1.5.0-1"}
         self.nvidia_library = None
         self.on_probe = None
@@ -151,15 +159,22 @@ class DesktopSetup(unittest.TestCase):
             if args[2] == "daemon-reload" and not self.manager:
                 result, output = 1, "Failed to connect to bus: No medium found"
             elif args[2] == "daemon-reload":
-                self.unit_command = KMS if self.drop.exists() else sys.executable
+                if not self.reload_ignores_drop_in:
+                    self.unit_command = KMS if self.drop.exists() else sys.executable
             elif args[2:4] == ["show", "default.target"]:
                 output = "polaris.service other.service" if self.want.exists() else "other.service"
             elif args[2] == "show" and "LoadState" in args[-1]:
                 state = self.service_states.pop(0) if self.service_states else ("active" if self.running else "inactive")
+                if state == "active" and self.starting:
+                    # ExecStartPre has finished, so the main process runs the
+                    # ExecStart the manager has loaded now.
+                    self.running, self.starting, self.serving = self.unit_command, False, True
+                    self.main_started = AFTER_RELOAD
                 pid = 200_000 + self.service_generation if self.running else 0
                 output = (f"LoadState=loaded\nActiveState={state}\nMainPID={pid}\n"
                           f"InvocationID={self.service_generation:032x}\n"
-                          f"ExecStart={{ path={self.unit_command} ; argv[]={self.unit_command} ; }}\n")
+                          f"ExecStart={{ path={self.unit_command} ; argv[]={self.unit_command} ; }}\n"
+                          f"ExecMainStartTimestampMonotonic={self.main_started if self.running else 0}\n")
             elif args[2] == "show":
                 output = (f"ActiveState=active\nMainPID=2889\nControlGroup={self.unit_group}\n"
                           f"ExecStart={{ path={self.unit_executable} ; argv[]={self.unit_executable} ; }}\n")
@@ -172,6 +187,7 @@ class DesktopSetup(unittest.TestCase):
                     self.running = self.unit_command
                     self.service_generation += 1
                     self.serving = True
+                    self.main_started = AFTER_RELOAD
         elif args[0] == "ss":
             if self.serving:
                 if self.hidden_listener_group is None:
@@ -191,7 +207,7 @@ class DesktopSetup(unittest.TestCase):
         output = io.StringIO()
         output.isatty = lambda: tty
         self.output = output
-        tick = iter(range(0, 200, 5))
+        tick = iter(range(1000, 1200, 5))
         if options is not None:
             frames = [*(frames or ("", "[ok] ")), *options, manager, next_deployment]
         real_open = builtins.open
@@ -204,7 +220,7 @@ class DesktopSetup(unittest.TestCase):
 
         def executable(path, *args, **kwargs):
             if path == f"/proc/{200_000 + self.service_generation}/exe":
-                if self.running == KMS:
+                if self.running == KMS or self.hide_exe:
                     raise PermissionError("capability-bearing helper")
                 return self.running
             return readlink(path, *args, **kwargs)
@@ -490,6 +506,80 @@ class DesktopSetup(unittest.TestCase):
         self.assertIn("running with the DRM/KMS helper", self.invoke("login", A, program=self.helper))
         self.assertFalse(any(set(c) & {"start", "restart"} for c in self.calls))
         self.assertFalse(self.job.exists())
+
+    def kms_login_job(self):
+        # A compatible package whose KMS request finishes at the next sign-in.
+        self.versions = {name: "1.5.1-2" for name in self.versions}
+        self.invoke("after-reboot", A, options=("1", "0"))
+        self.calls.clear()
+
+    def restarts(self):
+        return [c for c in self.calls if c[:3] == ["systemctl", "--user", "restart"]]
+
+    def test_login_accepts_the_helper_its_reload_started_and_clears_the_job(self):
+        self.kms_login_job()
+        # The packaged unit sleeps in ExecStartPre while the job runs host
+        # setup, so the package cannot report the helper as running yet.
+        self.starting = True
+        self.service_states = ["activating", "activating", "active"]
+        result = self.invoke("login", A, program=self.helper)
+        self.assertNotIn("will keep running", result)
+        self.assertIn("The Polaris service is running with the DRM/KMS helper.", result)
+        self.assertEqual(self.running, KMS)
+        self.assertEqual(self.restarts(), [])
+        self.assertEqual([c for c in self.calls if c[0] == "sudo"],
+                         [["sudo", "-H", sys.executable, "--setup-host", "--enable-kms"]])
+        self.assertFalse(self.job.exists() or self.helper.exists())
+
+    def test_a_service_started_before_the_reload_still_waits_then_clears_after_restart(self):
+        self.kms_login_job()
+        for boot, hidden in (("boot-2", False), ("boot-3", True)):
+            with self.subTest(hidden=hidden):
+                # Polaris started on the packaged binary before setup turned
+                # the drop-in on, whether or not its executable is readable.
+                self.boot_id.write_text(boot + "\n")
+                self.running, self.serving, self.hide_exe = sys.executable, True, hidden
+                self.main_started = BEFORE_RELOAD
+                self.calls.clear()
+                result = self.invoke("login", A, program=self.helper)
+                self.assertIn("The current Polaris session will keep running.", result)
+                self.assertNotIn("running with the DRM/KMS helper", result)
+                self.assertEqual(self.restarts(), [])
+                self.assertIn(f'"wait_boot":"{boot}"', self.job.read_text())
+                self.assertEqual(self.running, sys.executable)
+        # After the restart the unit starts the helper from the active drop-in
+        # while the job runs again. The job proves it and removes itself.
+        self.boot_id.write_text("boot-4\n")
+        self.invocation = "2" * 32
+        self.running, self.serving, self.hide_exe, self.main_started = None, False, False, 0
+        self.starting = True
+        self.service_states = ["activating", "active"]
+        result = self.invoke("login", A, program=self.helper)
+        self.assertNotIn("will keep running", result)
+        self.assertIn("The Polaris service is running with the DRM/KMS helper.", result)
+        self.assertEqual(self.restarts(), [])
+        self.assertFalse(self.job.exists() or self.helper.exists())
+        self.assertEqual(list(self.job.parent.iterdir()), [])
+
+    def test_a_service_that_fails_or_runs_another_command_is_not_taken_as_the_helper(self):
+        self.kms_login_job()
+        self.starting = True
+        self.service_states = ["activating", "failed"]
+        self.service_start_error = "polaris.service failed to start"
+        with self.assertRaisesRegex(SystemExit, "failed to start"):
+            self.invoke("login", A, program=self.helper)
+        self.assertNotIn("running with the DRM/KMS helper", self.output.getvalue())
+        self.assertTrue(self.job.exists())
+        # A unit whose loaded ExecStart is not the helper is refused before
+        # any start time is considered.
+        self.service_start_error = None
+        self.unit_command, self.reload_ignores_drop_in = sys.executable, True
+        self.starting = True
+        self.service_states = ["activating", "active"]
+        with self.assertRaisesRegex(SystemExit, "did not load"):
+            self.invoke("login", A, program=self.helper)
+        self.assertNotIn("running with the DRM/KMS helper", self.output.getvalue())
+        self.assertTrue(self.job.exists())
 
     def test_live_applied_job_continues_on_its_verified_next_deployment(self):
         self.group_live = False

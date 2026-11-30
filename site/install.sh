@@ -2654,6 +2654,7 @@ default_helper = user_state / "finish-host.py"
 desktop, helper = default_desktop, default_helper
 restart_pending = False
 finish_action = "deferred"
+reloaded_at = None
 
 
 def run(*args, check=True):
@@ -3119,11 +3120,19 @@ def start_desktop(deployment, plan, keep_job=False):
 
 def service_state():
     result = run("systemctl", "--user", "show", UNIT,
-                 "--property=LoadState,ActiveState,MainPID,ExecStart,InvocationID")
+                 "--property=LoadState,ActiveState,MainPID,ExecStart,InvocationID,ExecMainStartTimestampMonotonic")
     props = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
     if props.get("LoadState") != "loaded" or not props.get("ActiveState"):
         raise RuntimeError("The Polaris user service is unavailable or masked.")
     return props
+
+
+def started_after_reload(props):
+    # systemd and this program read the same CLOCK_MONOTONIC. A main process
+    # started after this program's daemon-reload ran the reloaded ExecStart.
+    started = props.get("ExecMainStartTimestampMonotonic", "")
+    return (reloaded_at is not None and started.isdigit() and int(started) > 0
+            and int(started) > reloaded_at * 1_000_000)
 
 
 def current_helper(props, proof):
@@ -3304,7 +3313,7 @@ def activate_options(deployment, plan, mutable, details):
         raise RuntimeError(f"The user manager did not load {active}. Check other Polaris service overrides.")
     native_current = f"The polaris user service already runs {KMS} (" in details
     started = False
-    if state == "active" and use_helper and not current_helper(props, native_current):
+    if state == "active" and use_helper and not current_helper(props, native_current or started_after_reload(props)):
         if not confirm_restart():
             if not mutable:
                 run("systemctl", "--user", "enable", UNIT)
@@ -3338,7 +3347,10 @@ def activate_options(deployment, plan, mutable, details):
                         and invocation != props.get("InvocationID"))
         same_instance = (after.get("InvocationID") == props.get("InvocationID")
                          and after["MainPID"] == props["MainPID"])
-        if not current_helper(after, new_instance or (native_current and same_instance)):
+        # The package's text describes the instance it saw. A start after the
+        # reload proves the instance it belongs to.
+        reloaded_current = (native_current and same_instance) or started_after_reload(after)
+        if not current_helper(after, new_instance or reloaded_current):
             raise RuntimeError("Could not verify that the running service switched to the packaged DRM/KMS helper.")
         print("The Polaris service is running with the DRM/KMS helper.")
     if not mutable:
@@ -3369,6 +3381,7 @@ def check_packages(deployment, plan):
 
 
 def finish(deployment, plan):
+    global reloaded_at
     mutable = deployment in ("dnf", "pacman")
     if deployment == "desktop" and plan:
         raise ValueError("Saved host options require a package manager or deployment.")
@@ -3471,6 +3484,7 @@ def finish(deployment, plan):
             print("Polaris will finish setup at your next desktop login.")
             return
         raise RuntimeError(reload.stdout.strip() or "The desktop service manager is unavailable.")
+    reloaded_at = time.monotonic()
     if plan:
         if activate_options(deployment, plan, mutable, details) and not plan["kms"] and plan["headless"]:
             previous, saved = queued_job()
