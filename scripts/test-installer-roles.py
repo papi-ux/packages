@@ -1056,6 +1056,56 @@ else:
         self.assertEqual(self.records("effects"), effects)
         self.assertEqual(self.records("completion"), [["now", boot], ["now", boot]])
 
+    def test_kms_packages_ostree_fresh_live_apply_runs_the_real_helper(self):
+        # Run the shipped helper itself after apply-live, as the desktop
+        # account even in a root CI container. Only the binary and boot ID
+        # paths change.
+        self.command_python.unlink()
+        self.command_python.write_text(f"""#!{sys.executable}
+import os, sys
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+if len(sys.argv) > 2 and Path(sys.argv[2]).name == 'finish-host.py':
+    sys.argv = sys.argv[2:]
+    boot_id = Path(os.environ['FIXTURE'], 'boot-id')
+    boot_id.write_text('boot-1\\n')
+    code = Path(sys.argv[0]).read_text().replace('POLARIS = "/usr/bin/polaris"', 'POLARIS = "polaris"')
+    code = code.replace('Path("/proc/sys/kernel/random/boot_id")', f'Path({{str(boot_id)!r}})')
+    with patch('os.geteuid', return_value=1000), patch('pwd.getpwuid', return_value=SimpleNamespace(pw_name='player')):
+        exec(compile(code, sys.argv[0], 'exec'), {{'__name__': '__main__', '__file__': sys.argv[0]}})
+else:
+    os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
+""")
+        self.command_python.chmod(0o755)
+        self.change(ostree=True)
+        view = self.run_cli("--role", "host", "--enable-kms")
+        boot, target = "b" * 64, "c" * 64
+        self.assertEqual([c for c in self.records("effects") if c[0] == "rpm-ostree"],
+                         [["rpm-ostree", "install", "--idempotent", "polaris", "polaris-kms"],
+                          ["rpm-ostree", "apply-live", "--target", target]])
+        self.assertEqual(self.state["boot_fields"]["unlocked"], "transient")
+        self.assertIn("KMS capture: Waiting for a compatible Polaris update.", view)
+        self.assertNotIn("Could not verify the immutable deployment", view)
+        self.assertNotIn("Polaris setup could not finish", view)
+        self.assertIn(["rpm-ostree", "db", "list", target], self.records("calls"))
+        self.assertFalse([c for c in self.records("privilege") if "--setup-host" in c])
+        job = self.case / "config/autostart/com.papiux.PolarisInstaller.desktop"
+        plan = json.loads(next(line for line in job.read_text().splitlines()
+                               if line.startswith("X-Polaris-Setup="))[len("X-Polaris-Setup="):])
+        self.assertEqual(plan["wait_update"], {"osname": "default", "checksum": target})
+        self.assertEqual(plan["next_deployment"], target)
+        self.assertIn(f"X-Polaris-Deployment={boot}\n", job.read_text())
+        saved = job.read_bytes()
+        # The same request is recognized on the finalized deployment.
+        self.change(boot_fields={"checksum": target}, pending=None)
+        effects = self.records("effects")
+        self.assertIn("KMS capture: Waiting for a compatible Polaris update.",
+                      self.run_cli("--role", "host", "--enable-kms"))
+        self.assertEqual(self.records("effects"), effects)
+        self.assertEqual(job.read_bytes(), saved)
+        self.assertFalse([c for c in self.records("privilege") if "--setup-host" in c])
+
     def test_kms_packages_ostree_regular_present_layers_only_helper(self):
         self.capture_package_completion()
         self.change(ostree=True, packages={"unrelated": "7", "polaris": "1.5.0-1"})

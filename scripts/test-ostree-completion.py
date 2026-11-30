@@ -500,6 +500,55 @@ class DesktopSetup(unittest.TestCase):
         self.assertIn("running with the DRM/KMS helper", self.invoke("login", A, program=self.helper))
         self.assertFalse(self.job.exists())
 
+    def live_apply(self):
+        # rpm-ostree apply-live keeps the booted checksum, marks it transiently
+        # unlocked and names the staged commit it applied.
+        self.booted, self.staged = A, B
+        self.boot_fields = {"unlocked": "transient", "live-replaced": B}
+
+    def test_live_applied_old_package_saves_the_request_for_the_rebooted_identity(self):
+        self.fixed_userdb = False
+        self.live_apply()
+        result = self.invoke("now", A, options=("1", "0"), next_deployment=B)
+        self.assertIn("KMS capture: Waiting for a compatible Polaris update.", result)
+        self.assertNotIn("Could not verify", result)
+        self.assertIn(["rpm-ostree", "db", "list", B], self.calls)
+        self.assertFalse(any(c[0] == "sudo" for c in self.calls))
+        plan = json.loads(next(line for line in self.job.read_text().splitlines()
+                               if line.startswith("X-Polaris-Setup="))[len("X-Polaris-Setup="):])
+        self.assertEqual(plan["wait_update"], {"osname": "default", "checksum": B})
+        saved = self.job.read_bytes(), self.helper.read_bytes()
+        # The finalized deployment has the identity the live boot saved.
+        self.booted, self.staged, self.boot_fields = B, None, {}
+        self.calls.clear()
+        self.assertIn("Waiting for a compatible Polaris update", self.invoke("login", A, program=self.helper))
+        self.assertEqual(self.calls, [["rpm-ostree", "status", "--json"]])
+        self.assertEqual((self.job.read_bytes(), self.helper.read_bytes()), saved)
+
+    def test_live_applied_compatible_package_enrolls_kms_on_the_live_boot(self):
+        self.versions = {name: "1.5.1-2" for name in self.versions}
+        self.live_apply()
+        result = self.invoke("now", A, options=("1", "0"), next_deployment=B)
+        self.assertIn("running with the DRM/KMS helper", result)
+        sudo = [c for c in self.calls if c[0] == "sudo"]
+        self.assertEqual(sudo, [["sudo", "-H", sys.executable, "--setup-host", "--enable-kms"]])
+        self.assertIn(["rpm-ostree", "db", "list", B], self.calls[:self.calls.index(sudo[0])])
+        self.assertEqual(self.running, KMS)
+        self.assertFalse(self.job.exists())
+
+    def test_unattributed_or_other_unlocks_are_refused_before_any_change(self):
+        self.versions = {name: "1.5.1-2" for name in self.versions}
+        self.booted, self.staged = A, B
+        for fields in ({"unlocked": "transient"}, {"unlocked": "hotfix", "live-replaced": B},
+                       {"unlocked": "hotfix"}, {"unlocked": "development", "live-replaced": B}):
+            with self.subTest(fields=fields):
+                self.boot_fields = fields
+                self.calls.clear()
+                with self.assertRaisesRegex(SystemExit, "Could not verify the immutable deployment for KMS setup"):
+                    self.invoke("now", A, options=("1", "0"), next_deployment=B)
+                self.assertEqual(self.calls, [["rpm-ostree", "status", "--json"]])
+                self.assertFalse(self.job.exists() or self.helper.exists())
+
     def test_root_and_another_account_cannot_enroll_or_consume_the_job(self):
         for mode in ("options-now", "options-after-reboot"):
             with self.subTest(mode=mode), self.assertRaisesRegex(SystemExit, "desktop account"):

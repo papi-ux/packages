@@ -2819,8 +2819,11 @@ def valid_image_identity(value):
 
 
 def image_identity(boot):
-    identity = {"osname": boot["osname"], "checksum": boot.get("live-replaced") or boot["checksum"]}
-    if boot["unlocked"] != "none" or not valid_image_identity(identity):
+    # rpm-ostree apply-live leaves a transient unlock bound to its live commit.
+    live = boot.get("live-replaced")
+    identity = {"osname": boot["osname"], "checksum": live or boot["checksum"]}
+    attributed = boot["unlocked"] == "none" or (boot["unlocked"] == "transient" and live)
+    if not attributed or not valid_image_identity(identity):
         raise RuntimeError("Could not verify the immutable deployment for KMS setup.")
     return identity
 
