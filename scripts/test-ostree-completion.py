@@ -92,6 +92,9 @@ class DesktopSetup(unittest.TestCase):
         # The fake clock starts at 1000 s. A main process started before the
         # helper's daemon-reload has an earlier CLOCK_MONOTONIC timestamp.
         self.main_started = 0
+        # What systemd stamps on the next main process: None leaves the
+        # property out, as a systemd without it would.
+        self.start_stamp = AFTER_RELOAD
         self.starting = False
         self.hide_exe = False
         self.reload_ignores_drop_in = False
@@ -169,12 +172,13 @@ class DesktopSetup(unittest.TestCase):
                     # ExecStartPre has finished, so the main process runs the
                     # ExecStart the manager has loaded now.
                     self.running, self.starting, self.serving = self.unit_command, False, True
-                    self.main_started = AFTER_RELOAD
+                    self.main_started = self.start_stamp
                 pid = 200_000 + self.service_generation if self.running else 0
                 output = (f"LoadState=loaded\nActiveState={state}\nMainPID={pid}\n"
                           f"InvocationID={self.service_generation:032x}\n"
-                          f"ExecStart={{ path={self.unit_command} ; argv[]={self.unit_command} ; }}\n"
-                          f"ExecMainStartTimestampMonotonic={self.main_started if self.running else 0}\n")
+                          f"ExecStart={{ path={self.unit_command} ; argv[]={self.unit_command} ; }}\n")
+                if self.main_started is not None:
+                    output += f"ExecMainStartTimestampMonotonic={self.main_started if self.running else 0}\n"
             elif args[2] == "show":
                 output = (f"ActiveState=active\nMainPID=2889\nControlGroup={self.unit_group}\n"
                           f"ExecStart={{ path={self.unit_executable} ; argv[]={self.unit_executable} ; }}\n")
@@ -187,7 +191,7 @@ class DesktopSetup(unittest.TestCase):
                     self.running = self.unit_command
                     self.service_generation += 1
                     self.serving = True
-                    self.main_started = AFTER_RELOAD
+                    self.main_started = self.start_stamp
         elif args[0] == "ss":
             if self.serving:
                 if self.hidden_listener_group is None:
@@ -560,6 +564,67 @@ class DesktopSetup(unittest.TestCase):
         self.assertEqual(self.restarts(), [])
         self.assertFalse(self.job.exists() or self.helper.exists())
         self.assertEqual(list(self.job.parent.iterdir()), [])
+
+    def test_an_unproven_start_of_the_helper_still_defers(self):
+        self.kms_login_job()
+        # The helper runs with its executable hidden, but its start cannot be
+        # placed after this job's reload: no stamp, a zero stamp, or a fork
+        # between host setup and the reload.
+        for boot, stamp in (("boot-2", None), ("boot-3", 0), ("boot-4", BEFORE_RELOAD)):
+            with self.subTest(stamp=stamp):
+                self.boot_id.write_text(boot + "\n")
+                self.running, self.serving, self.main_started = None, False, 0
+                self.starting, self.start_stamp = True, stamp
+                self.service_states = ["activating", "active"]
+                self.calls.clear()
+                result = self.invoke("login", A, program=self.helper)
+                self.assertEqual(self.running, KMS)
+                self.assertIn("The current Polaris session will keep running.", result)
+                self.assertNotIn("running with the DRM/KMS helper", result)
+                self.assertEqual(self.restarts(), [])
+                self.assertIn(f'"wait_boot":"{boot}"', self.job.read_text())
+
+    def test_parked_group_job_clears_at_the_next_sign_in_while_the_unit_starts(self):
+        # The live boot parks the drop-in until a new login group and saves
+        # the job. After the restart the unit is still in ExecStartPre when
+        # the job turns the drop-in on.
+        self.versions = {name: "1.5.1-2" for name in self.versions}
+        self.group_live = False
+        self.live_apply()
+        result = self.invoke("now", A, options=("1", "0"), next_deployment=B)
+        self.assertIn("DRM/KMS is waiting for a new login group.", result)
+        self.assertTrue(self.park.exists() and self.job.exists())
+        self.assertIn('"wait_manager":', self.job.read_text())
+        self.booted, self.staged, self.boot_fields = B, None, {}
+        self.boot_id.write_text("boot-2\n")
+        self.group_live, self.invocation = True, "2" * 32
+        self.running, self.serving, self.main_started = None, False, 0
+        self.starting = True
+        self.service_states = ["activating", "activating", "active"]
+        self.calls.clear()
+        result = self.invoke("login", A, program=self.helper)
+        self.assertNotIn("will keep running", result)
+        self.assertIn("The Polaris service is running with the DRM/KMS helper.", result)
+        self.assertEqual(self.restarts(), [])
+        self.assertFalse(self.park.exists())
+        self.assertFalse(self.job.exists() or self.helper.exists())
+
+    def test_waiting_request_recovers_on_a_compatible_update_while_the_unit_starts(self):
+        # A request parked for an incompatible package is applied by the
+        # login job once a compatible deployment boots (the recovering path).
+        self.fixed_userdb = False
+        self.invoke("now", A, options=("1", "0"))
+        self.assertIn('"wait_update":', self.job.read_text())
+        self.booted, self.fixed_userdb = B, True
+        self.versions = {name: "1.5.1-2" for name in self.versions}
+        self.starting = True
+        self.service_states = ["activating", "activating", "active"]
+        self.calls.clear()
+        result = self.invoke("login", A, program=self.helper)
+        self.assertNotIn("will keep running", result)
+        self.assertIn("The Polaris service is running with the DRM/KMS helper.", result)
+        self.assertEqual(self.restarts(), [])
+        self.assertFalse(self.job.exists() or self.helper.exists())
 
     def test_a_service_that_fails_or_runs_another_command_is_not_taken_as_the_helper(self):
         self.kms_login_job()
