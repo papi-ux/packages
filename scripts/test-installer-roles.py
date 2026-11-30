@@ -1117,6 +1117,61 @@ else:
                 self.assertEqual(entries(), [job.name])
                 self.assertFalse([c for c in self.records("privilege") if "--setup-host" in c])
 
+    def ostree_beta_receipt_reader(self):
+        # The real deployment reader runs, with its root-owned receipt path
+        # moved into the fixture and owned by this account. The finish helper
+        # is recorded at its handoff; its own suite covers what follows.
+        self.command_python.unlink()
+        self.command_python.write_text(f"""#!{sys.executable}
+import json, os, sys
+from pathlib import Path
+if len(sys.argv) > 2 and Path(sys.argv[2]).name == 'finish-host.py':
+    with (Path(os.environ['FIXTURE']) / 'completion').open('a') as log:
+        print(json.dumps(sys.argv[3:5]), file=log)
+elif sys.argv[1:3] == ['-I', '-']:
+    code = sys.stdin.read()
+    receipt = Path(os.environ['FIXTURE'], 'host-beta')
+    reader = 'Path("/var/lib/polaris-installer/host-beta")' in code
+    for old, new in (('Path("/var/lib/polaris-installer/host-beta")', f'Path({{str(receipt)!r}})'),
+                     ('receipt.stat().st_uid == 0', 'receipt.stat().st_uid == __import__("os").getuid()')):
+        if reader:
+            assert code.count(old) == 1, old
+            code = code.replace(old, new)
+    sys.argv = ['-', *sys.argv[3:]]
+    exec(compile(code, '<stdin>', 'exec'), {{'__name__': '__main__'}})
+else:
+    os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
+""")
+        self.command_python.chmod(0o755)
+        tag = "v1.5.1-beta.1"
+        self.change(ostree=True, public_documents=public_beta_documents(tag), public_assets=fedora_beta_packages(tag))
+        return "1.5.1~beta.1-1"
+
+    def test_ostree_fresh_beta_records_its_receipt_and_applies_live(self):
+        version = self.ostree_beta_receipt_reader()
+        view = self.run_cli("--role", "host", "--host-channel", "beta", "--enable-kms")
+        target = "c" * 64
+        layered = [c for c in self.records("effects") if c[0] == "rpm-ostree"]
+        self.assertEqual([c[:2] for c in layered], [["rpm-ostree", "install"], ["rpm-ostree", "apply-live"]])
+        self.assertEqual(layered[1], ["rpm-ostree", "apply-live", "--target", target])
+        self.assertNotIn("changed before live apply", view)
+        pair = [f"{name}-{version}.x86_64" for name in ("polaris", "polaris-kms")]
+        self.assertEqual(self.state["pending"]["requested-local-packages"], pair)
+        self.assertEqual(self.state["boot_fields"]["live-replaced"], target)
+        headers = self.state["pending_headers"]
+        self.assertEqual((self.case / "host-beta").read_text(),
+                         f"{pair[0]}|{headers['polaris']}|{pair[1]}|{headers['polaris-kms']}\n")
+        self.assertIn(f"{pair[0]} and {pair[1]} installed on this boot", view)
+        self.assertEqual(self.records("completion"), [["now", "b" * 64]])
+
+    def test_ostree_fresh_beta_stops_if_the_stage_changes_before_live_apply(self):
+        self.ostree_beta_receipt_reader()
+        self.change(switch_after_diff=True)
+        view = self.run_cli("--role", "host", "--host-channel", "beta", "--enable-kms", status=1)
+        self.assertIn("The staged deployment changed before live apply. Review the installer again.", view)
+        self.assertFalse(any(c[:2] == ["rpm-ostree", "apply-live"] for c in self.records("effects")))
+        self.assertEqual(self.records("completion"), [])
+
     def test_kms_packages_ostree_regular_present_layers_only_helper(self):
         self.capture_package_completion()
         self.change(ostree=True, packages={"unrelated": "7", "polaris": "1.5.0-1"})

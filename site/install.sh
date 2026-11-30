@@ -860,6 +860,17 @@ complete_ostree_package() {
   finish_ostree_host "$@" || exit "$?"
 }
 
+# After layering, the booted system and its packages are unchanged, every
+# selected Polaris RPM is staged, and nothing else joined the transaction.
+check_layered_target() {
+  [ "$before_boot" = "$boot_checksum" ] && [ "$before_packages" = "$boot_packages" ] ||
+    die 'The booted deployment changed during layering. Review the installer again.'
+  [ "$pending_checksum" != - ] && [ "$ostree_action" != layer ] ||
+    die 'The layering transaction returned without a verified staged Polaris RPM for every selected package.'
+  [ "$expected_base" = "$layer_base" ] ||
+    die 'The base image or other package requests changed during layering. Review the pending deployment before continuing.'
+}
+
 layer_ostree_package() {
   step 3 'Packages' "layering $missing_packages"
   reviewed_state="$ostree_state"
@@ -914,13 +925,17 @@ layer_ostree_package() {
   fi
 
   read_ostree_target
-  [ "$before_boot" = "$boot_checksum" ] && [ "$before_packages" = "$boot_packages" ] ||
-    die 'The booted deployment changed during layering. Review the installer again.'
-  [ "$pending_checksum" != - ] && [ "$ostree_action" != layer ] ||
-    die 'The layering transaction returned without a verified staged Polaris RPM for every selected package.'
-  [ "$expected_base" = "$layer_base" ] ||
-    die 'The base image or other package requests changed during layering. Review the pending deployment before continuing.'
-  if [ "${host_channel:-stable}" = beta ]; then record_host_beta_layer; fi
+  check_layered_target
+  if [ "${host_channel:-stable}" = beta ]; then
+    record_host_beta_layer
+    # The receipt is part of what the reader reports. Read and check the
+    # deployment again, so live apply compares against a state that has it.
+    recorded_commit=$pending_checksum
+    read_ostree_target
+    check_layered_target
+    [ "$pending_checksum" = "$recorded_commit" ] || die 'The staged deployment changed before live apply. Review the installer again.'
+    record_host_beta_layer
+  fi
   step_done "$pending_packages staged"
   if [ "$ostree_action" = now ]; then
     complete_ostree_package now

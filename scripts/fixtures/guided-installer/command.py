@@ -152,15 +152,27 @@ elif tool == "rpmkeys":
         reject()
 elif tool == "rpm":
     packages = state["packages"]
-    if args[:2] == ["-qa", "--qf"] and "%{SHA256HEADER}" in args[2]:
+    headers = state.get("rpm_headers", {})
+    staged = state.get("pending")
+    if (args[:1] == ["--root"] and isinstance(staged, dict) and "%{NEVRA}|%{SHA256HEADER}" in args[4]
+            and args[1] == f"/sysroot/ostree/deploy/default/deploy/{staged['checksum']}.{staged.get('serial', 0)}"):
+        # The reader inspects the staged deployment's own RPM database.
+        args, packages, headers = args[2:], state["pending_packages"], state.get("pending_headers", {})
+    if args[:2] == ["-qa", "--qf"] and "%{NEVRA}|%{SHA256HEADER}" in args[2]:
         for name in args[3:]:
             if name in packages:
-                header = state.get("rpm_headers", {}).get(name, "f" * 64)
+                evr = packages[name] if "-" in packages[name] else packages[name] + "-1"
+                print(f"{name}-{evr}.x86_64|{headers.get(name, 'f' * 64)}")
+    elif args[:2] == ["-qa", "--qf"] and "%{SHA256HEADER}" in args[2]:
+        for name in args[3:]:
+            if name in packages:
+                header = headers.get(name, "f" * 64)
                 print(name, "0:" + packages[name], "x86_64", header)
     elif "-qp" in args:
         name, evr, header = release_package(args[-1])
         print(f"{name}|0:{evr}|x86_64|{header}", end="")
-    elif args[0] == "--eval" and os.environ.get("BETA_INSTALLED") == os.environ.get("BETA_WANTED"):
+    elif args[0] == "--eval" and len({os.environ.get(v, "").removeprefix("0:") for v in ("BETA_INSTALLED", "BETA_WANTED")}) == 1:
+        # rpm.ver() reads a missing epoch as 0, so equal versions are not newer.
         print(0)
     elif (args[:3] == ["-q", "--qf", "%{NAME} %{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}\\n"]
             and args[3:] in (["polaris.x86_64", "polaris-kms.x86_64"], ["polaris", "polaris-kms"])):
@@ -209,7 +221,8 @@ elif tool == "dnf" and args[:1] in (["install"], ["upgrade"]):
     save()
 elif tool == "install":
     effect()
-    if args[-1] not in ("/etc/pki/rpm-gpg/RPM-GPG-KEY-polaris", "/etc/yum.repos.d/polaris.repo"):
+    if args[-1] not in ("/etc/pki/rpm-gpg/RPM-GPG-KEY-polaris", "/etc/yum.repos.d/polaris.repo",
+                        "/var/lib/polaris-installer/host-beta"):
         reject()
     shutil.copyfile(inside(args[-2], owned_tmp), root / Path(args[-1]).name)
 elif tool == "polaris" and args == ["--setup-host", "--help"]:
@@ -252,6 +265,22 @@ elif tool == "rpm-ostree":
         if state.get("missing_staged_kms"):
             del state["pending_packages"]["polaris-kms"]
         save()
+    elif args[:1] == ["install"] and args[1:] and all(arg.endswith(".rpm") for arg in args[1:]):
+        # Layer verified local Beta RPMs, as install_host_beta does.
+        effect()
+        parent = staged or boot
+        solved, headers = {}, {}
+        for path in args[1:]:
+            name, evr, header = release_package(path)
+            solved[name], headers[name] = evr, header
+        local = sorted(set(parent.get("requested-local-packages", [])).union(
+            f"{name}-{evr}.x86_64" for name, evr in solved.items()))
+        state["pending"] = {**parent, "booted": False, "staged": True, "checksum": "c" * 64, "serial": 0,
+                            "base-checksum": parent.get("base-checksum", parent["checksum"]),
+                            "requested-local-packages": local, **state.get("stage_fields", {})}
+        state["pending_packages"] = {**state.get("pending_packages", state["packages"]), **solved}
+        state["pending_headers"] = {**state.get("rpm_headers", {}), **headers}
+        save()
     elif staged and args == ["db", "diff", "--format=json", boot["checksum"], staged["checksum"]]:
         changes = []
         before, after = state["packages"], state["pending_packages"]
@@ -273,6 +302,7 @@ elif tool == "rpm-ostree":
     elif staged and args == ["apply-live", "--target", staged["checksum"]]:
         effect()
         state["packages"] = {**state["pending_packages"], **state.get("live_packages", {})}
+        state["rpm_headers"] = {**state.get("rpm_headers", {}), **state.get("pending_headers", {})}
         state["boot_fields"] = {**boot, "live-replaced": staged["checksum"], "unlocked": "transient"}
         save()
     elif args[0] == "uninstall":
