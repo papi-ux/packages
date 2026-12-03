@@ -82,6 +82,39 @@ PROGRAM = shell_function("read_ostree_target").split("<<'PY'\n", 1)[1].split("\n
 
 
 class StableReview(unittest.TestCase):
+    def test_local_beta_switch_uses_only_a_canonical_stable_marker(self):
+        setup = """
+set -eu
+host_channel=stable local_beta_recovery=1.5.0~beta.3-1 ostree_action=now
+boot_rpm=polaris-1.5.0~beta.3-1.x86_64 pending_rpm=- boot_kms=- pending_kms=-
+layer_base=base boot_checksum=boot pending_checksum=- layer_kms=0 BASE_URL=https://invalid.example
+curl() { printf '%s' "$marker"; return "$curl_status"; }
+note() { :; }
+rpm_newer() { printf '%s' "$newer"; }
+read_ostree_target() { :; }
+check_fedora_key() { :; }
+configure_fedora_repo() { :; }
+layer_ostree_package() { echo "$@"; }
+complete_ostree_package() { echo kept; }
+"""
+        program = setup + shell_function("served_version") + shell_function("install_ostree_selection") + "install_ostree_selection"
+        cases = [
+            ("v1.5.0", "polaris >= 1.5.0-1"), ("v1.5.0.1\n", "polaris >= 1.5.0.1-1"),
+            ("v2.13.10.20", "polaris >= 2.13.10.20-1"),
+        ]
+        invalid = ("v1.5.0.01", "V1.5.0.1", "v1.5.0.1.0", "v1.5.0.1-beta.1", "v1.5.0.1-rc.1",
+                   "v1.5.0.١", "v1.5.0.1 ", " v1.5.0.1", "v1.5.0.1\nignored", "v1.5.0.1\n\n")
+        cases.extend((bad, "kept") for bad in invalid)
+        for marker, expected in cases:
+            with self.subTest(marker=marker):
+                result = subprocess.run(["sh", "-c", program], capture_output=True, text=True, check=True,
+                                        env=dict(os.environ, marker=marker, curl_status="0", newer="0"))
+                self.assertEqual(result.stdout.strip(), expected)
+        for curl_status, newer in (("18", "0"), ("0", "1")):
+            result = subprocess.run(["sh", "-c", program], capture_output=True, text=True, check=True,
+                                    env=dict(os.environ, marker="v1.5.0.1", curl_status=curl_status, newer=newer))
+            self.assertEqual(result.stdout.strip(), "kept")
+
     def test_atomic_review_describes_the_selected_stable_recovery(self):
         setup = """
 set -eu
@@ -165,6 +198,9 @@ class Deployment(unittest.TestCase):
         plan = self.plan()
         self.assertEqual(plan[8], "layer")
         self.assertEqual(plan[13:15], ["polaris@>=@1.5.0-1", "polaris-kms"])
+
+        self.boot["requested-packages"] = ["polaris >= 1.5.0.1-1", "polaris-kms >= 1.5.0.1-1"]
+        self.assertEqual(self.plan()[13:15], ["polaris@>=@1.5.0.1-1", "polaris-kms@>=@1.5.0.1-1"])
 
     def test_ambiguous_or_image_owned_packages_remain_in_place(self):
         self.live = PAIR[:1]
