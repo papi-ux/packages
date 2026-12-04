@@ -225,33 +225,43 @@ fi
 
 if [ "$only" = arch ]; then
   require repo-add
+  require bsdtar
 
   arch_dir="$output_dir/arch/x86_64"
   rm -rf "$output_dir/arch"
   mkdir -p "$arch_dir"
 
-  arch_basenames=''
+  arch_basenames=()
   for name in $assets; do
     cp "$assets_dir/$name" "$arch_dir/"
     arch_in_repo="$arch_dir/$name"
+    pkginfo="$(bsdtar -xOf "$arch_in_repo" .PKGINFO)"
+    pkgname="$(sed -n 's/^pkgname = //p' <<< "$pkginfo")"
+    pkgver="$(sed -n 's/^pkgver = //p' <<< "$pkginfo")"
+    pkgarch="$(sed -n 's/^arch = //p' <<< "$pkginfo")"
+    expected_name=polaris
+    [[ "$name" != Polaris-kms-* ]] || expected_name=polaris-kms
+    [[ "$pkgname" = "$expected_name" && "$pkgver" = "$version-1" && "$pkgver" != */* && "$pkgarch" = x86_64 ]] ||
+      die "$name does not contain the expected $expected_name $version-1 x86_64 package"
+
+    # Preserve the fixed download URL. Pacman caches the database filename across releases.
+    repo_name="$pkgname-$pkgver-$pkgarch.pkg.tar.zst"
+    cp "$arch_in_repo" "$arch_dir/$repo_name"
     if [ -n "$gpg_key_id" ]; then
       gpg --batch --yes --detach-sign --no-armor --local-user "$gpg_key_id" "$arch_in_repo"
       [ -f "$arch_in_repo.sig" ] ||
         die "gpg reported success but no detached signature exists for $name"
+      cp "$arch_in_repo.sig" "$arch_dir/$repo_name.sig"
     fi
-    arch_basenames="$arch_basenames $name"
+    arch_basenames+=("$repo_name")
   done
 
-  # repo-add records the filename it is handed and pacman fetches exactly that,
-  # so a release asset does not have to be named like a pacman package. Both
-  # packages go into one database in one call: repo-add rewrites the database it
-  # is given, so calling it once per package would leave only the last one.
   if [ -n "$gpg_key_id" ]; then
     ( cd "$arch_dir" && repo-add --quiet --sign --key "$gpg_key_id" \
-        polaris.db.tar.gz $arch_basenames )
+        polaris.db.tar.gz "${arch_basenames[@]}" )
     [ -f "$arch_dir/polaris.db.tar.gz.sig" ] || die 'repo-add did not sign the database'
   else
-    ( cd "$arch_dir" && repo-add --quiet polaris.db.tar.gz $arch_basenames )
+    ( cd "$arch_dir" && repo-add --quiet polaris.db.tar.gz "${arch_basenames[@]}" )
   fi
   [ -f "$arch_dir/polaris.db" ] || die 'repo-add produced no polaris.db'
 

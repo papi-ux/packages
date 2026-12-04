@@ -9,7 +9,7 @@ case "${1:-}" in
   *) printf 'usage: %s fedora|arch [version]\n' "$0" >&2; exit 2 ;;
 esac
 
-fixture_version="${2:-9.8.7.1}"
+fixture_version="${2:-1.5.0.1}"
 [[ "$fixture_version" =~ ^[0-9]+(\.[0-9]+){2,3}$ ]] || exit 2
 bash scripts/test-publication-tags.sh
 
@@ -88,12 +88,14 @@ SPEC
   done
 fi
 
-if [ "$fixture_kind" = arch ]; then
+make_arch_assets() {
+  local version="$1" dest="$2"
+  mkdir -p "$dest"
   mkdir -p "$fixture_dir/package/usr/share/polaris"
   cat > "$fixture_dir/package/.PKGINFO" <<PKGINFO
 pkgname = polaris
 pkgbase = polaris
-pkgver = ${fixture_version}-1
+pkgver = ${version}-1
 pkgdesc = Polaris repository verification fixture
 url = https://example.invalid
 builddate = 1
@@ -104,7 +106,7 @@ license = MIT
 PKGINFO
   printf 'fixture\n' > "$fixture_dir/package/usr/share/polaris/fixture.txt"
   bsdtar --uid 0 --gid 0 -C "$fixture_dir/package" -cf - .PKGINFO usr |
-    zstd --quiet -o "$fixture_dir/assets/Polaris-arch-x86_64.pkg.tar.zst"
+    zstd --quiet -o "$dest/Polaris-arch-x86_64.pkg.tar.zst"
 
   # The helper package, as above: it depends on its exact base version, so a database
   # holding one of the pair is a dependency nothing can satisfy.
@@ -112,10 +114,14 @@ PKGINFO
   sed -e 's/^pkgname = polaris$/pkgname = polaris-kms/' \
       -e 's/^pkgbase = polaris$/pkgbase = polaris-kms/' \
       "$fixture_dir/package/.PKGINFO" > "$fixture_dir/package-kms/.PKGINFO"
-  printf 'depend = polaris=%s-1\n' "$fixture_version" >> "$fixture_dir/package-kms/.PKGINFO"
+  printf 'depend = polaris=%s-1\n' "$version" >> "$fixture_dir/package-kms/.PKGINFO"
   printf 'fixture\n' > "$fixture_dir/package-kms/usr/share/polaris/fixture-kms.txt"
   bsdtar --uid 0 --gid 0 -C "$fixture_dir/package-kms" -cf - .PKGINFO usr |
-    zstd --quiet -o "$fixture_dir/assets/Polaris-kms-arch-x86_64.pkg.tar.zst"
+    zstd --quiet -o "$dest/Polaris-kms-arch-x86_64.pkg.tar.zst"
+}
+
+if [ "$fixture_kind" = arch ]; then
+  make_arch_assets "$fixture_version" "$fixture_dir/assets"
 fi
 
 bash scripts/build-package-repos.sh --only "$fixture_kind" \
@@ -148,6 +154,41 @@ verify_fixture() {
     --skip-release-api --poll-attempts 1
 }
 
+# Exercise a real first system upgrade from the released Stable pair. Some clients
+# also have fixed-name downloads from a Beta, independent of the installed version.
+if [[ "$fixture_kind" = arch && "$fixture_version" = 1.5.0.1 ]]; then
+  for old in 1.5.0 1.5.1beta.1; do
+    make_arch_assets "$old" "$fixture_dir/$old"
+    for asset in "$fixture_dir/$old/"*.zst; do
+      gpg --batch --detach-sign --local-user "$fingerprint" "$asset"
+    done
+  done
+  for cached in 1.5.0 1.5.1beta.1; do
+    client="$fixture_dir/client-$cached"
+    mkdir -p "$client"/{root,db/local,cache}
+    cat > "$client/pacman.conf" <<CONF
+[options]
+Architecture = x86_64
+SigLevel = Required DatabaseRequired
+LocalFileSigLevel = Required
+Include = $fixture_dir/repo/arch/polaris.conf
+CONF
+    pm=(pacman --config "$client/pacman.conf" --root "$client/root" --dbpath "$client/db"
+        --cachedir "$client/cache" --gpgdir "$GNUPGHOME" --logfile "$client/pacman.log")
+    "${pm[@]}" -U --noconfirm "$fixture_dir/1.5.0/"*.zst
+    cp "$fixture_dir/$cached/"* "$client/cache/"
+    for pkg in polaris polaris-kms; do [[ "$("${pm[@]}" -Q "$pkg")" = "$pkg 1.5.0-1" ]]; done
+    (cd "$client/cache" && sha256sum Polaris*) > "$client/before"
+    LC_ALL=C "${pm[@]}" -Syu --noconfirm 2>&1 | tee "$client/upgrade.log"
+    if grep -Fq 'Do you want to delete' "$client/upgrade.log"; then exit 1; fi
+    for pkg in polaris polaris-kms; do
+      [[ "$("${pm[@]}" -Q "$pkg")" = "$pkg 1.5.0.1-1" ]]
+      [[ -s "$client/cache/$pkg-1.5.0.1-1-x86_64.pkg.tar.zst.sig" ]]
+    done
+    (cd "$client/cache" && sha256sum -c "$client/before")
+    echo "First signed Arch upgrade with $cached cached PASS"
+  done
+fi
 
 verify_fixture
 

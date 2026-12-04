@@ -338,15 +338,24 @@ if [ "$only" = arch ]; then
       die "arch database reports $db_version, expected $expected_package_version"
   done
 
-  public_arch="$verification_dir/public.pkg.tar.zst"
-  release_arch="$verification_dir/release.pkg.tar.zst"
-  download arch/x86_64/Polaris-arch-x86_64.pkg.tar.zst "$public_arch"
-  download arch/x86_64/Polaris-arch-x86_64.pkg.tar.zst.sig "$verification_dir/public.pkg.tar.zst.sig"
-  verify_signature "$verification_dir/public.pkg.tar.zst.sig" "$public_arch"
-  release_asset Polaris-arch-x86_64.pkg.tar.zst "$release_arch"
-  [ "$(sha256sum "$public_arch" | awk '{print $1}')" = \
-    "$(sha256sum "$release_arch" | awk '{print $1}')" ] ||
-    die 'repository Arch package hash differs from the GitHub release asset'
+  for pkg in polaris polaris-kms; do
+    canonical="$pkg-$expected_package_version-x86_64.pkg.tar.zst"
+    db_filename="$(bsdtar -xOf "$verification_dir/polaris.db" "$pkg-$expected_package_version/desc" |
+      awk '/^%FILENAME%$/ { getline; print }')"
+    [ "$db_filename" = "$canonical" ] || die "$pkg database filename differs from $canonical"
+    fixed="Polaris${pkg#polaris}-arch-x86_64.pkg.tar.zst"
+    release_asset "$fixed" "$verification_dir/release-$fixed"
+    release_digest="$(sha256sum < "$verification_dir/release-$fixed")"
+    for name in "$fixed" "$canonical"; do
+      download "arch/x86_64/$name" "$verification_dir/$name"
+      download "arch/x86_64/$name.sig" "$verification_dir/$name.sig"
+      [ "$(sha256sum < "$verification_dir/$name")" = "$release_digest" ] ||
+        die "$name differs from the release asset"
+    done
+    verify_signature "$verification_dir/$canonical.sig" "$verification_dir/$canonical"
+    [ "$(sha256sum < "$verification_dir/$canonical.sig")" = "$(sha256sum < "$verification_dir/$fixed.sig")" ] ||
+      die "$pkg signature differs between repository filenames"
+  done
 fi
 
 if [ "$only" = routes ]; then
