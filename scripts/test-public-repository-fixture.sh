@@ -6,8 +6,12 @@ set -euo pipefail
 
 case "${1:-}" in
   fedora|arch) fixture_kind="$1" ;;
-  *) printf 'usage: %s fedora|arch\n' "$0" >&2; exit 2 ;;
+  *) printf 'usage: %s fedora|arch [version]\n' "$0" >&2; exit 2 ;;
 esac
+
+fixture_version="${2:-9.8.7.1}"
+[[ "$fixture_version" =~ ^[0-9]+(\.[0-9]+){2,3}$ ]] || exit 2
+bash scripts/test-publication-tags.sh
 
 fixture_dir="$(mktemp -d "${TMPDIR:-/tmp}/polaris-repo-fixture.XXXXXX")"
 trap 'rm -rf -- "$fixture_dir"' EXIT
@@ -37,9 +41,9 @@ if [ "$fixture_kind" = fedora ]; then
   mkdir -p "$rpmbuild_dir"/{BUILD,BUILDROOT,RPMS,SOURCES,SPECS,SRPMS}
   for fedora_release in 44 45; do
   printf 'Fedora %s fixture\n' "$fedora_release" > "$rpmbuild_dir/SOURCES/polaris.txt"
-  cat > "$rpmbuild_dir/SPECS/polaris.spec" <<'SPEC'
+  cat > "$rpmbuild_dir/SPECS/polaris.spec" <<SPEC
 Name: polaris
-Version: 9.8.7
+Version: ${fixture_version}
 Release: 1
 Summary: Polaris repository verification fixture
 License: MIT
@@ -57,7 +61,7 @@ install -m 0644 %{SOURCE0} %{buildroot}/usr/share/polaris/fixture.txt
 /usr/share/polaris/fixture.txt
 SPEC
   rpmbuild --define "_topdir $rpmbuild_dir" -bb "$rpmbuild_dir/SPECS/polaris.spec"
-  cp "$rpmbuild_dir/RPMS/x86_64/polaris-9.8.7-1.x86_64.rpm" \
+  cp "$rpmbuild_dir/RPMS/x86_64/polaris-${fixture_version}-1.x86_64.rpm" \
     "$fixture_dir/assets/Polaris-fedora${fedora_release}-x86_64.rpm"
 
   # The repository carries the DRM/KMS helper beside the base package, and the helper
@@ -68,7 +72,7 @@ SPEC
       -e '/^BuildArch:/a Requires: polaris = %{version}-%{release}' \
       "$rpmbuild_dir/SPECS/polaris.spec" > "$rpmbuild_dir/SPECS/polaris-kms.spec"
   rpmbuild --define "_topdir $rpmbuild_dir" -bb "$rpmbuild_dir/SPECS/polaris-kms.spec"
-  cp "$rpmbuild_dir/RPMS/x86_64/polaris-kms-9.8.7-1.x86_64.rpm" \
+  cp "$rpmbuild_dir/RPMS/x86_64/polaris-kms-${fixture_version}-1.x86_64.rpm" \
     "$fixture_dir/assets/Polaris-kms-fedora${fedora_release}-x86_64.rpm"
   done
 
@@ -76,7 +80,7 @@ SPEC
   for missing in Polaris-fedora45-x86_64.rpm Polaris-kms-fedora45-x86_64.rpm; do
     mv "$fixture_dir/assets/$missing" "$fixture_dir/$missing"
     expect_failure "missing $missing" bash scripts/build-package-repos.sh \
-      --only fedora --assets "$fixture_dir/assets" --version 9.8.7 \
+      --only fedora --assets "$fixture_dir/assets" --version "$fixture_version" \
       --output "$fixture_dir/incomplete-repo"
     grep -F "missing release asset: $fixture_dir/assets/$missing" "$fixture_dir/negative.log"
     [ ! -e "$fixture_dir/incomplete-repo/fedora" ]
@@ -86,10 +90,10 @@ fi
 
 if [ "$fixture_kind" = arch ]; then
   mkdir -p "$fixture_dir/package/usr/share/polaris"
-  cat > "$fixture_dir/package/.PKGINFO" <<'PKGINFO'
+  cat > "$fixture_dir/package/.PKGINFO" <<PKGINFO
 pkgname = polaris
 pkgbase = polaris
-pkgver = 9.8.7-1
+pkgver = ${fixture_version}-1
 pkgdesc = Polaris repository verification fixture
 url = https://example.invalid
 builddate = 1
@@ -108,17 +112,17 @@ PKGINFO
   sed -e 's/^pkgname = polaris$/pkgname = polaris-kms/' \
       -e 's/^pkgbase = polaris$/pkgbase = polaris-kms/' \
       "$fixture_dir/package/.PKGINFO" > "$fixture_dir/package-kms/.PKGINFO"
-  printf 'depend = polaris=9.8.7-1\n' >> "$fixture_dir/package-kms/.PKGINFO"
+  printf 'depend = polaris=%s-1\n' "$fixture_version" >> "$fixture_dir/package-kms/.PKGINFO"
   printf 'fixture\n' > "$fixture_dir/package-kms/usr/share/polaris/fixture-kms.txt"
   bsdtar --uid 0 --gid 0 -C "$fixture_dir/package-kms" -cf - .PKGINFO usr |
     zstd --quiet -o "$fixture_dir/assets/Polaris-kms-arch-x86_64.pkg.tar.zst"
 fi
 
 bash scripts/build-package-repos.sh --only "$fixture_kind" \
-  --assets "$fixture_dir/assets" --version 9.8.7 --output "$fixture_dir/repo" \
+  --assets "$fixture_dir/assets" --version "$fixture_version" --output "$fixture_dir/repo" \
   --base-url "file://$fixture_dir/repo" --gpg-key-id "$fingerprint" \
-  --release-tag v9.8.7 --release-sha "$fixture_sha"
-printf 'v9.8.7' > "$fixture_dir/repo/PUBLISHED_TAG"
+  --release-tag "v$fixture_version" --release-sha "$fixture_sha"
+printf 'v%s' "$fixture_version" > "$fixture_dir/repo/PUBLISHED_TAG"
 
 if [ "$fixture_kind" = fedora ]; then
   grep -Fx "baseurl=file://$fixture_dir/repo/fedora/\$releasever/\$basearch" \
@@ -138,7 +142,7 @@ PYTHON
 fi
 
 verify_fixture() {
-  bash scripts/verify-public-repository.sh --only "$fixture_kind" --tag v9.8.7 \
+  bash scripts/verify-public-repository.sh --only "$fixture_kind" --tag "v$fixture_version" \
     --release-sha "$fixture_sha" --expected-fingerprint "$fingerprint" \
     --base-url "file://$fixture_dir/repo" --release-assets "$fixture_dir/assets" \
     --skip-release-api --poll-attempts 1
@@ -201,9 +205,9 @@ PY
   epoch_assets="$fixture_dir/epoch-assets"
   mkdir "$epoch_assets"
   cp "$fixture_dir/assets/"* "$epoch_assets/"
-  cp "$epoch_dir/RPMS/x86_64/polaris-9.8.7-1.x86_64.rpm" \
+  cp "$epoch_dir/RPMS/x86_64/polaris-${fixture_version}-1.x86_64.rpm" \
     "$epoch_assets/Polaris-fedora44-x86_64.rpm"
   expect_failure 'nonzero RPM epoch' \
     bash scripts/build-package-repos.sh --only fedora --assets "$epoch_assets" \
-      --version 9.8.7 --output "$fixture_dir/epoch-repo"
+      --version "$fixture_version" --output "$fixture_dir/epoch-repo"
 fi

@@ -80,7 +80,7 @@ require gpg
 if [ -n "$gpg_key_id" ]; then
   [ -n "$release_tag" ] || die 'signed repositories require --release-tag'
   [ -n "$release_sha" ] || die 'signed repositories require --release-sha'
-  [[ "$release_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
+  [[ ${#release_tag} -le 128 && "$release_tag" =~ ^v(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2,3}$ ]] ||
     die "release tag is not a stable semantic version: $release_tag"
   [[ "$release_sha" =~ ^[0-9a-fA-F]{40}$ ]] || die 'release SHA must be a full 40-character commit SHA'
   [ "${release_tag#v}" = "$version" ] ||

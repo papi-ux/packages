@@ -71,7 +71,7 @@ case "$only" in
   *) die "--only must be fedora, arch, or routes, not: $only" ;;
 esac
 [ -n "$tag" ] || die 'missing --tag'
-[[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "tag is not a stable version tag: $tag"
+[[ ${#tag} -le 128 && "$tag" =~ ^v(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2,3}$ ]] || die "tag is not a stable version tag: $tag"
 version="${tag#v}"
 expected_package_version="${expected_package_version:-$version-1}"
 [ -n "$expected_fingerprint" ] || die 'missing --expected-fingerprint'
