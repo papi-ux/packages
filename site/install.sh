@@ -445,11 +445,12 @@ installed_version() {
 served_version() {
   if [ "${1:-}" = recovery ]; then set -- --disable -fsS --connect-timeout 2 --max-time 4
   else set -- -fsS --max-time 20; fi
-  published_tag="$(curl "$@" "$BASE_URL/PUBLISHED_TAG" 2>/dev/null)" || return 0
-  case "$published_tag" in
-    v[0-9]*.[0-9]*.[0-9]*) printf '%s\n' "${published_tag#v}" ;;
-  esac
-  return 0
+  # Read exactly one Stable tag. Discard a partial response if curl failed.
+  { curl "$@" "$BASE_URL/PUBLISHED_TAG" 2>/dev/null || printf '\ninvalid\n'; } |
+    LC_ALL=C awk '
+      NR == 1 && /^v(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2,3}$/ { version = substr($0, 2) }
+      END { if (NR == 1 && version != "") print version }
+    '
 }
 
 # An ostree host layers rather than installs. rpm-ostree takes the key from the
@@ -705,7 +706,9 @@ try:
     normal_after = set(requested).union(missing)
     local_after = set(local_requests)
     def repo_requests(name):
-        return [r for r in requested if r == name or re.fullmatch(re.escape(name) + r" >= [0-9]+\.[0-9]+\.[0-9]+-1", r)]
+        number = r"(?:0|[1-9][0-9]*)"
+        floor = re.escape(name) + rf" >= {number}(?:\.{number}){{2,3}}-1"
+        return [r for r in requested if r == name or re.fullmatch(floor, r)]
     replace = {}
     for name in names:
         rows = repo_requests(name)
@@ -976,9 +979,7 @@ install_ostree_selection() {
       [ "$ostree_action" != layer ] || die 'Use the matching Beta for a new KMS helper.' ;;
     *)
       stable=$(served_version recovery)
-      case "$stable" in *[!0-9.]*) stable='' ;; esac
-      if printf '%s\n' "$stable" | LC_ALL=C grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' &&
-        [ "$(rpm_newer "$local_beta_recovery" "$stable-1")" = 0 ]; then
+      if [ -n "$stable" ] && [ "$(rpm_newer "$local_beta_recovery" "$stable-1")" = 0 ]; then
         return_stable_version="$stable-1"
         for rpm_identity in "$boot_rpm" "$pending_rpm" "$boot_kms" "$pending_kms"; do
           [ "$rpm_identity" != - ] || continue
@@ -1941,7 +1942,7 @@ product, suffix, host_repo, nova_feed, app = sys.argv[1:]
 api = "https://api.github.com/repos/papi-ux/" + product
 releases = "https://github.com/papi-ux/" + product + "/releases"
 number = r"(0|[1-9][0-9]*)"
-tag_pattern = re.compile(r"v" + r"\.".join([number] * 3) + r"(?:-(beta|rc)\." + number + r")?")
+tag_pattern = re.compile(r"v" + r"\.".join([number] * 3) + rf"(?:-(beta|rc)\.{number}|\.{number})?")
 digest = re.compile(r"[0-9a-f]{64}")
 BETA, RC, STABLE = range(3)
 
@@ -1989,9 +1990,10 @@ def line(url):
 def version(tag):
     match = tag_pattern.fullmatch(tag) if isinstance(tag, str) and len(tag) <= 128 else None
     if match:
-        major, minor, patch, channel, iteration = match.groups()
+        major, minor, patch, channel, iteration, maintenance = match.groups()
+        # Within Stable, the three-part release precedes every maintenance release.
         return (int(major), int(minor), int(patch), {None: STABLE, "rc": RC, "beta": BETA}[channel],
-                int(iteration or 0))
+                int(iteration or maintenance or -1))
 
 
 def public_release(stable_tag):

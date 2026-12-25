@@ -71,8 +71,9 @@ case "$only" in
   *) die "--only must be fedora, arch, or routes, not: $only" ;;
 esac
 [ -n "$tag" ] || die 'missing --tag'
-[[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "tag is not a stable version tag: $tag"
+[[ ${#tag} -le 128 && "$tag" =~ ^v(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2,3}$ ]] || die "tag is not a stable version tag: $tag"
 version="${tag#v}"
+expected_package_version_explicit="$expected_package_version"
 expected_package_version="${expected_package_version:-$version-1}"
 [ -n "$expected_fingerprint" ] || die 'missing --expected-fingerprint'
 case "$poll_attempts" in *[!0-9]*|'') die 'poll attempts must be an integer' ;; esac
@@ -324,6 +325,22 @@ if [ "$only" = arch ]; then
   grep -Fx "Server = $base_url/arch/\$arch" "$verification_dir/polaris.conf" >/dev/null ||
     die 'arch configuration does not use the public repository URL'
 
+  release_asset 'Polaris-arch-x86_64.pkg.tar.zst' "$verification_dir/release-Polaris-arch-x86_64.pkg.tar.zst"
+  release_arch_pkgver="$(bsdtar -xOf "$verification_dir/release-Polaris-arch-x86_64.pkg.tar.zst" .PKGINFO |
+    sed -n 's/^pkgver = //p')"
+  release_arch_pkgrel="${release_arch_pkgver##*-}"
+  release_arch_pkgrel_ok=true
+  case "$release_arch_pkgrel" in ''|0*|*[!0123456789]*) release_arch_pkgrel_ok=false ;; esac
+  [[ "$release_arch_pkgver" = "$version-$release_arch_pkgrel" && "$release_arch_pkgrel_ok" = true && "$release_arch_pkgver" != */* ]] ||
+    die "release Arch asset reports pkgver ${release_arch_pkgver:-missing}, expected ${version}-<pkgrel>=1"
+  if [ -n "$expected_package_version_explicit" ]; then
+    arch_expected_version="$expected_package_version_explicit"
+    [ "$release_arch_pkgver" = "$arch_expected_version" ] ||
+      die "release Arch asset reports $release_arch_pkgver, expected $arch_expected_version"
+  else
+    arch_expected_version="$release_arch_pkgver"
+  fi
+
   download arch/x86_64/polaris.db "$verification_dir/polaris.db"
   download arch/x86_64/polaris.db.sig "$verification_dir/polaris.db.sig"
   verify_signature "$verification_dir/polaris.db.sig" "$verification_dir/polaris.db"
@@ -334,19 +351,34 @@ if [ "$only" = arch ]; then
   [ "$db_names" = 'polaris polaris-kms ' ] ||
     die "arch database holds [$db_names], expected [polaris polaris-kms ]"
   for db_version in $(printf '%s\n' "$db_desc" | awk '/^%VERSION%$/ { getline; print }'); do
-    [ "$db_version" = "$expected_package_version" ] ||
-      die "arch database reports $db_version, expected $expected_package_version"
+    [ "$db_version" = "$arch_expected_version" ] ||
+      die "arch database reports $db_version, expected $arch_expected_version"
   done
+  bsdtar -xOf "$verification_dir/polaris.db" "polaris-kms-$arch_expected_version/desc" |
+    awk '/^%DEPENDS%$/ { in_dep=1; next } /^%/ { in_dep=0 } in_dep && NF { print }' |
+    grep -Fxq "polaris=$arch_expected_version" ||
+    die "arch database polaris-kms entry does not pin polaris=$arch_expected_version"
 
-  public_arch="$verification_dir/public.pkg.tar.zst"
-  release_arch="$verification_dir/release.pkg.tar.zst"
-  download arch/x86_64/Polaris-arch-x86_64.pkg.tar.zst "$public_arch"
-  download arch/x86_64/Polaris-arch-x86_64.pkg.tar.zst.sig "$verification_dir/public.pkg.tar.zst.sig"
-  verify_signature "$verification_dir/public.pkg.tar.zst.sig" "$public_arch"
-  release_asset Polaris-arch-x86_64.pkg.tar.zst "$release_arch"
-  [ "$(sha256sum "$public_arch" | awk '{print $1}')" = \
-    "$(sha256sum "$release_arch" | awk '{print $1}')" ] ||
-    die 'repository Arch package hash differs from the GitHub release asset'
+  for pkg in polaris polaris-kms; do
+    canonical="$pkg-$arch_expected_version-x86_64.pkg.tar.zst"
+    db_filename="$(bsdtar -xOf "$verification_dir/polaris.db" "$pkg-$arch_expected_version/desc" |
+      awk '/^%FILENAME%$/ { getline; print }')"
+    [ "$db_filename" = "$canonical" ] || die "$pkg database filename differs from $canonical"
+    fixed="Polaris${pkg#polaris}-arch-x86_64.pkg.tar.zst"
+    if [ ! -f "$verification_dir/release-$fixed" ]; then
+      release_asset "$fixed" "$verification_dir/release-$fixed"
+    fi
+    release_digest="$(sha256sum < "$verification_dir/release-$fixed")"
+    for name in "$fixed" "$canonical"; do
+      download "arch/x86_64/$name" "$verification_dir/$name"
+      download "arch/x86_64/$name.sig" "$verification_dir/$name.sig"
+      [ "$(sha256sum < "$verification_dir/$name")" = "$release_digest" ] ||
+        die "$name differs from the release asset"
+    done
+    verify_signature "$verification_dir/$canonical.sig" "$verification_dir/$canonical"
+    [ "$(sha256sum < "$verification_dir/$canonical.sig")" = "$(sha256sum < "$verification_dir/$fixed.sig")" ] ||
+      die "$pkg signature differs between repository filenames"
+  done
 fi
 
 if [ "$only" = routes ]; then

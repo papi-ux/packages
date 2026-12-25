@@ -182,6 +182,44 @@ sys.exit(response.get("exit", 0))
                                     release(product, "v1.9.13")])
             self.probe(function)  # Stable publisher and release history disagree.
 
+    def test_maintenance_stable_tracks_public_releases(self):
+        old, stable = "v1.5.0", "v1.5.0.1"
+        beta = "v1.5.1-beta.2"
+        rows = [release("polaris", tag) for tag in (old, stable, "v1.5.1-beta.1")]
+        rows.append(release("polaris", beta, assets=packages(beta, FEDORA)))
+        self.releases("polaris", rows)
+        self.put(MARKER, stable + "\n")
+        self.probe(HOST, identity(beta))
+        self.put(MARKER, old)
+        self.probe(HOST)  # Both Stable releases are public, but the marker still names the old one.
+        self.put(MARKER, stable)
+        for newer in ("v1.5.0.10", "v1.5.1-rc.1", "v1.5.1"):
+            with self.subTest(newer=newer):
+                self.releases("polaris", rows + [release("polaris", newer)])
+                self.probe(HOST)
+
+    def test_malformed_maintenance_markers_are_refused(self):
+        for tag in ("v1.5.0.01", "V1.5.0.1", "v1.5.0.1.0", "v1.5.0.1-beta.1",
+                    "v1.5.0.1-rc.1", "v1.5.0.١", "v1.5.0.1 ", " v1.5.0.1"):
+            with self.subTest(tag=tag):
+                self.put(MARKER, tag)
+                self.releases("polaris", [release("polaris", tag), release("polaris", BETA, assets=self.host_assets)])
+                self.probe(HOST)
+
+    def test_four_part_prerelease_is_never_a_beta_offer(self):
+        tag = "v1.5.1.1-beta.1"
+        stable = "v1.5.0.1"
+        self.put(MARKER, stable)
+        self.releases("polaris", [release("polaris", stable), release("polaris", tag, assets=packages(tag, FEDORA))])
+        self.probe(HOST)
+
+    def test_nova_maintenance_stable_and_next_beta(self):
+        stable, beta = "v1.5.0.1", "v1.5.1-beta.2"
+        self.feed("stable", stable, "f")
+        self.feed("beta", beta, "e")
+        self.releases("nova", [release("nova", tag) for tag in ("v1.5.0", stable, beta)])
+        self.probe(PLAYER, beta + "|" + "e" * 64)
+
     def test_draft_tag_only_and_withdrawal(self):
         for product, function in (("polaris", HOST), ("nova", PLAYER)):
             stable = release(product, STABLE)
