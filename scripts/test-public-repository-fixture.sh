@@ -89,13 +89,14 @@ SPEC
 fi
 
 make_arch_assets() {
-  local version="$1" dest="$2"
+  local version="$1" dest="$2" pkgrel="${3:-1}" kms_pkgrel="${4:-${3:-1}}" kms_depend_pkgrel="${5:-${4:-${3:-1}}}"
   mkdir -p "$dest"
+  rm -rf "$fixture_dir/package" "$fixture_dir/package-kms"
   mkdir -p "$fixture_dir/package/usr/share/polaris"
   cat > "$fixture_dir/package/.PKGINFO" <<PKGINFO
 pkgname = polaris
 pkgbase = polaris
-pkgver = ${version}-1
+pkgver = ${version}-${pkgrel}
 pkgdesc = Polaris repository verification fixture
 url = https://example.invalid
 builddate = 1
@@ -113,8 +114,9 @@ PKGINFO
   mkdir -p "$fixture_dir/package-kms/usr/share/polaris"
   sed -e 's/^pkgname = polaris$/pkgname = polaris-kms/' \
       -e 's/^pkgbase = polaris$/pkgbase = polaris-kms/' \
+      -e "s/^pkgver = ${version}-${pkgrel}$/pkgver = ${version}-${kms_pkgrel}/" \
       "$fixture_dir/package/.PKGINFO" > "$fixture_dir/package-kms/.PKGINFO"
-  printf 'depend = polaris=%s-1\n' "$version" >> "$fixture_dir/package-kms/.PKGINFO"
+  printf 'depend = polaris=%s-%s\n' "$version" "$kms_depend_pkgrel" >> "$fixture_dir/package-kms/.PKGINFO"
   printf 'fixture\n' > "$fixture_dir/package-kms/usr/share/polaris/fixture-kms.txt"
   bsdtar --uid 0 --gid 0 -C "$fixture_dir/package-kms" -cf - .PKGINFO usr |
     zstd --quiet -o "$dest/Polaris-kms-arch-x86_64.pkg.tar.zst"
@@ -188,6 +190,83 @@ CONF
     (cd "$client/cache" && sha256sum -c "$client/before")
     echo "First signed Arch upgrade with $cached cached PASS"
   done
+
+  # Exercise pkgrel > 1 (1.5.0.1-2) assembly, read-back verification, and signed
+  # upgrade from 1.5.0-1, plus fail-closed checks on mismatched pkgrel/pin/db names.
+  make_arch_assets "$fixture_version" "$fixture_dir/assets-r2" 2 2 2
+  bash scripts/build-package-repos.sh --only arch \
+    --assets "$fixture_dir/assets-r2" --version "$fixture_version" --output "$fixture_dir/repo-r2" \
+    --base-url "file://$fixture_dir/repo-r2" --gpg-key-id "$fingerprint" \
+    --release-tag "v$fixture_version" --release-sha "$fixture_sha"
+  printf 'v%s' "$fixture_version" > "$fixture_dir/repo-r2/PUBLISHED_TAG"
+  bash scripts/verify-public-repository.sh --only arch --tag "v$fixture_version" \
+    --release-sha "$fixture_sha" --expected-fingerprint "$fingerprint" \
+    --base-url "file://$fixture_dir/repo-r2" --release-assets "$fixture_dir/assets-r2" \
+    --skip-release-api --poll-attempts 1
+
+  client_r2="$fixture_dir/client-r2"
+  mkdir -p "$client_r2"/{root,db/local,cache}
+  cat > "$client_r2/pacman.conf" <<CONF
+[options]
+Architecture = x86_64
+SigLevel = Required DatabaseRequired
+LocalFileSigLevel = Required
+Include = $fixture_dir/repo-r2/arch/polaris.conf
+CONF
+  pm_r2=(pacman --config "$client_r2/pacman.conf" --root "$client_r2/root" --dbpath "$client_r2/db"
+         --cachedir "$client_r2/cache" --gpgdir "$GNUPGHOME" --logfile "$client_r2/pacman.log")
+  "${pm_r2[@]}" -U --noconfirm "$fixture_dir/1.5.0/"*.zst
+  cp "$fixture_dir/1.5.0/"* "$client_r2/cache/"
+  LC_ALL=C "${pm_r2[@]}" -Syu --noconfirm 2>&1 | tee "$client_r2/upgrade.log"
+  if grep -Fq 'Do you want to delete' "$client_r2/upgrade.log"; then exit 1; fi
+  for pkg in polaris polaris-kms; do
+    [[ "$("${pm_r2[@]}" -Q "$pkg")" = "$pkg 1.5.0.1-2" ]]
+    [[ -s "$client_r2/cache/$pkg-1.5.0.1-2-x86_64.pkg.tar.zst.sig" ]]
+  done
+  echo "Signed Arch pkgrel=2 upgrade (1.5.0-1 -> 1.5.0.1-2) PASS"
+
+  # Reject mismatched pkgrel between polaris and polaris-kms.
+  make_arch_assets "$fixture_version" "$fixture_dir/assets-mismatch-pkgrel" 2 1 1
+  expect_failure 'mismatched Arch pkgrel between polaris and polaris-kms' \
+    bash scripts/build-package-repos.sh --only arch \
+      --assets "$fixture_dir/assets-mismatch-pkgrel" --version "$fixture_version" \
+      --output "$fixture_dir/repo-bad-1"
+
+  # Reject mismatched polaris-kms exact dependency pin (1.5.0.1-2 pinning 1.5.0.1-1).
+  make_arch_assets "$fixture_version" "$fixture_dir/assets-mismatch-pin" 2 2 1
+  expect_failure 'mismatched polaris-kms dependency pin' \
+    bash scripts/build-package-repos.sh --only arch \
+      --assets "$fixture_dir/assets-mismatch-pin" --version "$fixture_version" \
+      --output "$fixture_dir/repo-bad-2"
+
+  # Reject invalid pkgrel=0 and wrong upstream version.
+  make_arch_assets "$fixture_version" "$fixture_dir/assets-pkgrel-zero" 0 0 0
+  expect_failure 'invalid Arch pkgrel=0' \
+    bash scripts/build-package-repos.sh --only arch \
+      --assets "$fixture_dir/assets-pkgrel-zero" --version "$fixture_version" \
+      --output "$fixture_dir/repo-bad-3"
+  make_arch_assets "1.5.0.2" "$fixture_dir/assets-wrong-ver" 1 1 1
+  expect_failure 'wrong Arch upstream version' \
+    bash scripts/build-package-repos.sh --only arch \
+      --assets "$fixture_dir/assets-wrong-ver" --version "$fixture_version" \
+      --output "$fixture_dir/repo-bad-4"
+
+  # Reject unversioned DB filename in public read-back verifier.
+  cp -a "$fixture_dir/repo-r2" "$fixture_dir/repo-unversioned-db"
+  (
+    cd "$fixture_dir/repo-unversioned-db/arch/x86_64"
+    rm -f polaris.db* polaris.files*
+    repo-add --quiet --sign --key "$fingerprint" polaris.db.tar.gz \
+      Polaris-arch-x86_64.pkg.tar.zst Polaris-kms-arch-x86_64.pkg.tar.zst
+    for link in polaris.db polaris.files polaris.db.sig polaris.files.sig; do
+      if [ -L "$link" ]; then target="$(readlink "$link")"; rm "$link"; cp "$target" "$link"; fi
+    done
+  )
+  expect_failure 'unversioned Arch database filename' \
+    bash scripts/verify-public-repository.sh --only arch --tag "v$fixture_version" \
+      --release-sha "$fixture_sha" --expected-fingerprint "$fingerprint" \
+      --base-url "file://$fixture_dir/repo-unversioned-db" --release-assets "$fixture_dir/assets-r2" \
+      --skip-release-api --poll-attempts 1
 fi
 
 verify_fixture

@@ -232,6 +232,7 @@ if [ "$only" = arch ]; then
   mkdir -p "$arch_dir"
 
   arch_basenames=()
+  arch_pkgver=''
   for name in $assets; do
     cp "$assets_dir/$name" "$arch_dir/"
     arch_in_repo="$arch_dir/$name"
@@ -241,8 +242,20 @@ if [ "$only" = arch ]; then
     pkgarch="$(sed -n 's/^arch = //p' <<< "$pkginfo")"
     expected_name=polaris
     [[ "$name" != Polaris-kms-* ]] || expected_name=polaris-kms
-    [[ "$pkgname" = "$expected_name" && "$pkgver" = "$version-1" && "$pkgver" != */* && "$pkgarch" = x86_64 ]] ||
-      die "$name does not contain the expected $expected_name $version-1 x86_64 package"
+    pkgrel="${pkgver##*-}"
+    pkgrel_ok=true
+    case "$pkgrel" in ''|0*|*[!0123456789]*) pkgrel_ok=false ;; esac
+    [[ "$pkgname" = "$expected_name" && "$pkgver" = "$version-$pkgrel" && "$pkgrel_ok" = true && "$pkgver" != */* && "$pkgarch" = x86_64 ]] ||
+      die "$name does not contain the expected $expected_name ${version}-<pkgrel>=1 x86_64 package (got $pkgname $pkgver $pkgarch)"
+    if [ -z "$arch_pkgver" ]; then
+      arch_pkgver="$pkgver"
+    elif [ "$pkgver" != "$arch_pkgver" ]; then
+      die "$name carries version $pkgver, which does not match $arch_pkgver"
+    fi
+    if [ "$expected_name" = polaris-kms ]; then
+      grep -Fxq "depend = polaris=$arch_pkgver" <<< "$pkginfo" ||
+        die "$name must pin exact dependency polaris=$arch_pkgver"
+    fi
 
     # Preserve the fixed download URL. Pacman caches the database filename across releases.
     repo_name="$pkgname-$pkgver-$pkgarch.pkg.tar.zst"
@@ -268,7 +281,7 @@ if [ "$only" = arch ]; then
   # repo-add leaves polaris.db and polaris.files as symlinks to the .tar.gz.
   # pacman fetches polaris.db by name over HTTP, and a static host serves a
   # symlink as its target's name in a text file rather than following it, so
-  # these are materialized as real files.
+  # these are materialized as real files with fresh timestamps.
   for link in polaris.db polaris.files polaris.db.sig polaris.files.sig; do
     if [ -L "$arch_dir/$link" ]; then
       target="$(readlink "$arch_dir/$link")"
@@ -276,23 +289,40 @@ if [ "$only" = arch ]; then
       cp "$arch_dir/$target" "$arch_dir/$link"
     fi
   done
+  for db_artifact in polaris.db polaris.db.tar.gz polaris.files polaris.files.tar.gz \
+                     polaris.db.sig polaris.db.tar.gz.sig polaris.files.sig polaris.files.tar.gz.sig; do
+    [ -f "$arch_dir/$db_artifact" ] && touch "$arch_dir/$db_artifact"
+  done
 
-  # The versions pacman will compare against, read back out of the database it
-  # just wrote rather than trusted from the filenames. Every entry is checked,
-  # not just the first: polaris-kms pins "polaris=<exact version>", so one of the
-  # two carrying a different version is a dependency nothing can satisfy.
+  # The versions and versioned filenames pacman will compare against, read back
+  # out of the database it just wrote rather than trusted from inputs. Every
+  # entry is checked, not just the first: polaris-kms pins "polaris=<exact version>",
+  # so one of the two carrying a different pkgrel is a dependency nothing can satisfy.
   db_versions="$(tar -xzOf "$arch_dir/polaris.db.tar.gz" --wildcards '*/desc' |
     awk '/^%VERSION%$/ { getline; print }')"
   db_entries=0
   for db_version in $db_versions; do
     db_entries=$((db_entries + 1))
-    [ "$db_version" = "$version-1" ] ||
-      die "pacman database reports version $db_version but the release requires $version-1"
+    [ "$db_version" = "$arch_pkgver" ] ||
+      die "pacman database reports version $db_version but the release requires $arch_pkgver"
   done
   expected_entries="$(printf '%s\n' $assets | wc -l | tr -d ' ')"
   [ "$db_entries" = "$expected_entries" ] ||
     die "pacman database holds $db_entries packages but $expected_entries were assembled"
-  printf '  database records %s\n' "$db_version"
+  for repo_name in "${arch_basenames[@]}"; do
+    pkg_entry="${repo_name%-x86_64.pkg.tar.zst}"
+    db_filename="$(tar -xzOf "$arch_dir/polaris.db.tar.gz" "$pkg_entry/desc" |
+      awk '/^%FILENAME%$/ { getline; print }')"
+    [ "$db_filename" = "$repo_name" ] ||
+      die "pacman database filename for $pkg_entry is ${db_filename:-missing}, expected $repo_name"
+    if [[ "$pkg_entry" == polaris-kms-* ]]; then
+      tar -xzOf "$arch_dir/polaris.db.tar.gz" "$pkg_entry/desc" |
+        awk '/^%DEPENDS%$/ { in_dep=1; next } /^%/ { in_dep=0 } in_dep && NF { print }' |
+        grep -Fxq "polaris=$arch_pkgver" ||
+        die "pacman database entry $pkg_entry does not pin polaris=$arch_pkgver"
+    fi
+  done
+  printf '  database records %s\n' "$arch_pkgver"
 
   # Without an explicit SigLevel pacman falls back to the checksum in the
   # database and reports "Validated By: SHA-256 Sum" -- it never looks at the
